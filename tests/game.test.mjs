@@ -206,3 +206,46 @@ console.log("game analytics: volleyball rules + jump checks passed");
   assert.equal(cameraMotion(f, f.slice(), W, H).state, "same");
 }
 console.log("game analytics: repeated-frame check passed");
+
+// 15. Racket sports: serve, overhead, volley, forehand / backhand, two hits on one side.
+{
+  const { classifyRacketHit, strokeSide, racketFault, createRallyLog: mk } = await import("../js/game/shots.js");
+  const body = (leftX, rightX) => { const lm = Array.from({ length:33 }, () => ({ x:0.5, y:0.5, visibility:0.9 }));
+    lm[11] = { x:leftX, y:0.3, visibility:0.9 }; lm[12] = { x:rightX, y:0.3, visibility:0.9 }; return lm; };
+  const away = body(0.4, 0.6), facing = body(0.6, 0.4);        // back to the camera / facing the camera
+  assert.equal(strokeSide(away, 0.8), "forehand");             // right-hander, ball on their right
+  assert.equal(strokeSide(away, 0.2), "backhand");
+  assert.equal(strokeSide(facing, 0.8), "backhand");           // facing us: image right is their left
+  assert.equal(strokeSide(away, 0.8, true), "backhand");       // left-hander
+  assert.equal(strokeSide(away, 0.51), null);                  // in front of the body: unclear
+  assert.equal(classifyRacketHit({ first:true }).type, "serve");
+  assert.equal(classifyRacketHit({ shape:"one-high", bounced:true }).type, "overhead");
+  assert.equal(classifyRacketHit({ bounced:false, side:"forehand" }).type, "volley");
+  assert.equal(classifyRacketHit({ bounced:true, side:"backhand" }).type, "backhand");
+  assert.equal(classifyRacketHit({ bounced:true }).type, "groundstroke");
+  const log = mk(); log.add({ team:"A", slot:0, type:"serve" });
+  assert.equal(log.bouncedSinceLast, false); log.bounce(); assert.equal(log.bouncedSinceLast, true);
+  assert.equal(racketFault(log, "A"), "twice"); assert.equal(racketFault(log, "B"), null);
+  log.add({ team:"B", slot:2, type:"forehand" }); assert.equal(log.bouncedSinceLast, false, "a hit clears the bounce");
+}
+// 16. Tennis court: the tracker and on-court filter use the sport's size.
+{
+  const { GAME_SPORTS } = await import("../js/game/sports.js");
+  const { onCourt, courtCorners } = await import("../js/game/track.js");
+  const t = GAME_SPORTS.tennis;
+  assert.ok(onCourt([20, 9], 1, t.court) && !onCourt([20, 9]), "20 m is on a tennis court, not a beach court");
+  assert.deepEqual(courtCorners(t.court)[2], [23.77, 10.97]);
+  const tr = createTracker({ court:t.court, maxPlayers:2 });
+  for(let f = 0; f < 40; f++) tr.update([[3, 5], [20, 5]], f / 30);
+  assert.deepEqual(tr.players.map(p => p.team).sort(), ["A", "B"], "singles: one player per side");
+}
+console.log("game analytics: tennis / padel checks passed");
+// 17. A rally that ends with the ball standing still (picked up, resting) still counts.
+{
+  const bt = createBallTracker({ scale:720 });
+  for(let f = 0; f < 60; f++){ const t = f / 30; bt.update([{ x:300 + 100 * t, y:300 + 40 * Math.sin(3 * t), score:0.8 }], t); }   // 2 s in play
+  for(let f = 60; f < 90; f++) bt.update([{ x:500, y:300, score:0.8 }], f / 30);                                              // then still
+  for(let f = 90; f < 150; f++) bt.update([], f / 30);
+  assert.equal(bt.state.rallies, 1, "the rally before the still part counts");
+}
+console.log("game analytics: still-ending rally check passed");

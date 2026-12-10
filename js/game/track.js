@@ -6,8 +6,9 @@
 //  (rallies + touches).
 // ============================================================================
 
-export const COURT_W = 16, COURT_H = 8;          // beach court, metres
+export const COURT_W = 16, COURT_H = 8;          // default: beach court, metres (sports.js has the others)
 export const MAX_PLAYERS = 4;                    // beach 2v2
+const BEACH = { w:COURT_W, h:COURT_H };
 
 const SMOOTH = 0.35;            // EMA weight of the newest foot position
 const MATCH_M = 1.5;            // max jump (m) to keep the same player between frames
@@ -60,9 +61,10 @@ export function projectSafe(H, x, y){
   return H[6]*x + H[7]*y + H[8] > 1e-9 ? project(H, x, y) : null;
 }
 // Corners are tapped near-left, near-right, far-right, far-left.
-export const COURT_CORNERS = [[0, 0], [COURT_W, 0], [COURT_W, COURT_H], [0, COURT_H]];
-export const onCourt = ([x, y], margin = 1) =>
-  x > -margin && x < COURT_W + margin && y > -margin && y < COURT_H + margin;
+export const courtCorners = (c = BEACH) => [[0, 0], [c.w, 0], [c.w, c.h], [0, c.h]];
+export const COURT_CORNERS = courtCorners();
+export const onCourt = ([x, y], margin = 1, c = BEACH) =>
+  x > -margin && x < c.w + margin && y > -margin && y < c.h + margin;
 
 // ---- Tracker ----------------------------------------------------------------
 // update(feet, t): feet = on-court foot points in metres, t = time in seconds.
@@ -72,7 +74,8 @@ export const onCourt = ([x, y], margin = 1) =>
 // near-left half are team A, the other 2 team B. Teams then follow the players,
 // so they survive side switches.
 const simOf = (a, b) => { if(!a || !b) return null; let s = 0; for(let i = 0; i < a.length; i++) s += Math.sqrt(a[i] * b[i]); return s; };
-export function createTracker(){
+// court = { w, h } in metres, maxPlayers = 2 or 4 (sports.js).
+export function createTracker({ court = BEACH, maxPlayers = MAX_PLAYERS } = {}){
   let players = [];
 
   function newPlayer(pos, t){
@@ -102,16 +105,16 @@ export function createTracker(){
     if(sig) p.sig = p.sig ? p.sig.map((v, i) => v + SIG_SMOOTH * (sig[i] - v)) : Float32Array.from(sig);
     if(frozen) return;
     p.sumX += p.pos[0]; p.n++;
-    const gx = Math.floor(p.pos[0] / COURT_W * HEAT_W), gy = Math.floor(p.pos[1] / COURT_H * HEAT_H);
+    const gx = Math.floor(p.pos[0] / court.w * HEAT_W), gy = Math.floor(p.pos[1] / court.h * HEAT_H);
     if(gx >= 0 && gx < HEAT_W && gy >= 0 && gy < HEAT_H) p.heat[gy * HEAT_W + gx]++;
   }
   function assignTeams(){
     if(players.every(p => p.team)) return;
     const ready = players.filter(p => p.n >= TEAM_SAMPLES);
-    if(players.length === MAX_PLAYERS && ready.length === MAX_PLAYERS){
-      [...players].sort((a, b) => a.sumX / a.n - b.sumX / b.n).forEach((p, i) => { p.team = i < 2 ? "A" : "B"; });
-    } else if(players.length < MAX_PLAYERS){                // practice with fewer players: by side
-      ready.forEach(p => { if(!p.team) p.team = p.sumX / p.n < COURT_W / 2 ? "A" : "B"; });
+    if(players.length === maxPlayers && ready.length === maxPlayers){
+      [...players].sort((a, b) => a.sumX / a.n - b.sumX / b.n).forEach((p, i) => { p.team = i < maxPlayers / 2 ? "A" : "B"; });
+    } else if(players.length < maxPlayers){                 // singles or practice: by side
+      ready.forEach(p => { if(!p.team) p.team = p.sumX / p.n < court.w / 2 ? "A" : "B"; });
     }
   }
 
@@ -142,7 +145,7 @@ export function createTracker(){
         left.delete(fi); got.set(p, fi);
       }
       for(const fi of left){
-        if(players.length < MAX_PLAYERS){ const p = newPlayer(feet[fi], t); players.push(p); got.set(p, fi); continue; }
+        if(players.length < maxPlayers){ const p = newPlayer(feet[fi], t); players.push(p); got.set(p, fi); continue; }
         let best = null, bd = Infinity;
         for(const p of players){
           if(p.visible) continue;
@@ -247,6 +250,9 @@ export function createBallTracker({ scale = 720 } = {}){        // scale = frame
         const old = pts.filter(p => t - p.t >= STATIC_S);
         if(old.length && pts.every(p => Math.hypot(p.x - b.x, p.y - b.y) < 0.03 * scale)){
           ignored.push({ x:b.x, y:b.y, until:t + STATIC_IGNORE_S });   // still for 0.5 s: not in play
+          // the ball in play before this still part may already have made a rally: count it
+          const stillSince = Math.min(...pts.map(p => p.t));
+          if(rallyStart != null && stillSince - rallyStart >= MIN_RALLY_S){ lastSeen = stillSince; endRally(); }
           pts = []; rallyStart = null; touches = 0;
           return { ball:null, touch:null };
         }

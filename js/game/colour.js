@@ -23,20 +23,21 @@ export function rgbToHsv(r, g, b){
 
 // Beach balls are yellow + blue (+ white). White alone matches sand glare and
 // sky, so only the coloured panels seed a blob; the closing step joins them.
-const BALL_COLOURS = [
+const BALL_COLOURS = [                  // default: volleyball (sports.js has each sport's ball)
   { h:[38, 72],   s:0.40, v:0.45 },     // yellow
   { h:[190, 245], s:0.40, v:0.25 },     // blue
 ];
-const isBallColour = (r, g, b) => {
+const isColour = (colours, r, g, b) => {
   const [h, s, v] = rgbToHsv(r, g, b);
-  return BALL_COLOURS.some(c => h >= c.h[0] && h <= c.h[1] && s >= c.s && v >= c.v);
+  return colours.some(c => h >= c.h[0] && h <= c.h[1] && s >= c.s && v >= c.v);
 };
 const MOTION = 28;          // grey-level change that counts as motion
 
 // cur, prev, prev2: RGBA arrays (w×h) of this frame and the 2 before it.
-// exclude: boxes [{x,y,w,h}] to skip (players' legs).
+// exclude: boxes [{x,y,w,h}] to skip (players' legs). colours / minR: the
+// sport's ball (default volleyball); minR as a fraction of frame height.
 // Returns [{ x, y, r, score }] in the same pixel units, best first.
-export function findBallBlobs(cur, prev, w, h, { prev2 = null, exclude = [] } = {}){
+export function findBallBlobs(cur, prev, w, h, { prev2 = null, exclude = [], colours = BALL_COLOURS, minR: minRFrac = 0.004 } = {}){
   // Only pixels that are ball-coloured AND moving count. A still blue sky or a
   // blue court then never joins the ball, and a ball at rest is not in play.
   // 3-frame difference: a pixel must differ from BOTH earlier frames, so the
@@ -48,7 +49,7 @@ export function findBallBlobs(cur, prev, w, h, { prev2 = null, exclude = [] } = 
     const g = grey(cur, p);
     if(Math.abs(g - grey(prev, p)) <= MOTION) continue;
     if(prev2 && Math.abs(g - grey(prev2, p)) <= MOTION) continue;
-    if(isBallColour(cur[p], cur[p+1], cur[p+2])) mask[i] = 1;
+    if(isColour(colours, cur[p], cur[p+1], cur[p+2])) mask[i] = 1;
   }
   // 2 px square dilation joins the yellow and blue panels across the white panels
   const dilate = src => {
@@ -63,7 +64,7 @@ export function findBallBlobs(cur, prev, w, h, { prev2 = null, exclude = [] } = 
     return d;
   };
   const joined = dilate(dilate(mask));
-  const minR = Math.max(1.5, 0.004 * h), maxR = 0.05 * h;    // ball diameter 0.8–10 % of frame height
+  const minR = Math.max(1, minRFrac * h), maxR = 0.05 * h;    // ball diameter 0.8–10 % of frame height
   const seen = new Uint8Array(n), out = [];
   for(let s = 0; s < n; s++){
     if(!joined[s] || seen[s]) continue;
