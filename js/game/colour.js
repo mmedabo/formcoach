@@ -118,3 +118,19 @@ export function similarity(a, b){
   for(let i = 0; i < a.length; i++) s += Math.sqrt(a[i] * b[i]);
   return s;
 }
+
+// ---- Camera motion -------------------------------------------------------------
+// Share of background pixels (outside the players' boxes) that changed since the
+// last frame. A tripod: a few % (wind, waves). A panning phone: most of them.
+// A scene cut: nearly all. Samples every 2nd pixel in each direction.
+export function backgroundChange(cur, prev, w, h, exclude = []){
+  if(!prev) return 0;
+  let changed = 0, total = 0;
+  for(let y = 0; y < h; y += 2) for(let x = 0; x < w; x += 2){
+    if(exclude.some(b => x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h)) continue;
+    const p = (y * w + x) * 4;
+    const d = Math.abs(cur[p] + cur[p+1] + cur[p+2] - prev[p] - prev[p+1] - prev[p+2]) / 3;
+    total++; if(d > 18) changed++;
+  }
+  return total ? changed / total : 0;
+}

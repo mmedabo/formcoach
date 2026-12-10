@@ -12,7 +12,7 @@ export const MAX_PLAYERS = 4;                    // beach 2v2
 const SMOOTH = 0.35;            // EMA weight of the newest foot position
 const MATCH_M = 1.5;            // max jump (m) to keep the same player between frames
 const STEP_M = 0.3;             // movement smaller than this is pose jitter, not running
-const MAX_SPEED = 9;            // m/s; faster than this is a tracking jump, not running
+const MAX_SPEED = 7.5;          // m/s; faster than this on sand is a tracking jump, not running
 // Stamina is our own estimate from movement only. It is not a physiological measure.
 const DRAIN = v => 0.1 * v + 0.15 * v * v;      // points per second at speed v (m/s)
 const RECOVER = 0.08;           // points per second while standing
@@ -54,6 +54,11 @@ export function project(H, x, y){
   const w = H[6]*x + H[7]*y + H[8];
   return [(H[0]*x + H[1]*y + H[2]) / w, (H[3]*x + H[4]*y + H[5]) / w];
 }
+// Like project(), but null for a point at or behind the camera's horizon
+// (w ≤ 0), where the result flips to the wrong side of the image.
+export function projectSafe(H, x, y){
+  return H[6]*x + H[7]*y + H[8] > 1e-9 ? project(H, x, y) : null;
+}
 // Corners are tapped near-left, near-right, far-right, far-left.
 export const COURT_CORNERS = [[0, 0], [COURT_W, 0], [COURT_W, COURT_H], [0, COURT_H]];
 export const onCourt = ([x, y], margin = 1) =>
@@ -74,7 +79,9 @@ export function createTracker(){
     return { slot:players.length, pos, seen:t, anchor:pos, anchorT:t, dist:0, stamina:100, touches:0, visible:true,
       speed:0, maxSpeed:0, sig:null, team:null, sumX:0, n:0, heat:new Float32Array(HEAT_W * HEAT_H) };
   }
+  let frozen = false;               // camera moving: keep identities, count no movement
   function move(p, f, t){
+    if(frozen) return jump(p, f, t);
     const dt = t - p.seen;
     p.pos = [p.pos[0] + SMOOTH*(f[0] - p.pos[0]), p.pos[1] + SMOOTH*(f[1] - p.pos[1])];
     const d = Math.hypot(p.pos[0] - p.anchor[0], p.pos[1] - p.anchor[1]);
@@ -93,6 +100,7 @@ export function createTracker(){
   }
   function observe(p, sig){                      // per visible frame: colour, side, coverage
     if(sig) p.sig = p.sig ? p.sig.map((v, i) => v + SIG_SMOOTH * (sig[i] - v)) : Float32Array.from(sig);
+    if(frozen) return;
     p.sumX += p.pos[0]; p.n++;
     const gx = Math.floor(p.pos[0] / COURT_W * HEAT_W), gy = Math.floor(p.pos[1] / COURT_H * HEAT_H);
     if(gx >= 0 && gx < HEAT_W && gy >= 0 && gy < HEAT_H) p.heat[gy * HEAT_W + gx]++;
@@ -111,8 +119,11 @@ export function createTracker(){
     get players(){ return players; },
     reset(){ players = []; },
     resetStats(){ players.forEach(p => { p.dist = 0; p.stamina = 100; p.touches = 0; p.maxSpeed = 0; p.heat.fill(0); }); },
-    // feet: on-court foot points (m); sigs: shirt signatures in the same order (optional)
-    update(feet, t, sigs = []){
+    // feet: on-court foot points (m); sigs: shirt signatures in the same order (optional).
+    // opts.frozen: the camera is moving, so court positions are not true. Names
+    // are kept (shirt colours), but distance, speed, stamina, coverage and teams are not updated.
+    update(feet, t, sigs = [], opts = {}){
+      frozen = !!opts.frozen;
       players.forEach(p => { p.visible = false; });
       const pairs = [];
       players.forEach((p, pi) => feet.forEach((f, fi) => {
@@ -142,9 +153,35 @@ export function createTracker(){
         if(best){ jump(best, feet[fi], t); got.set(best, fi); }
       }
       for(const [p, fi] of got) observe(p, sigs[fi]);
-      assignTeams();
+      if(!frozen) assignTeams();
       return players;
     }
+  };
+}
+
+// ---- Jump detector (one per player, image space) -------------------------------
+// update(feetY, boxH, t): feetY = bottom of the player's box in pixels (image y
+// grows downward), boxH = box height. Airborne = feet more than JUMP_UP of a
+// body height above the standing level. On landing it returns the air time and
+// the jump height from it (h = g·T²/8), which needs no camera scale.
+const JUMP_UP = 0.1, JUMP_DOWN = 0.05, AIR_MIN_S = 0.15, AIR_MAX_S = 1.2, G = 9.81;
+export function createJumpDetector(){
+  let ground = null, air = null;                 // standing feet level; take-off time
+  return {
+    reset(){ ground = null; air = null; },
+    update(feetY, boxH, t){
+      if(ground == null){ ground = feetY; return null; }
+      const up = (ground - feetY) / boxH;
+      if(air == null){
+        if(up > JUMP_UP){ air = t; return null; }
+        ground += 0.2 * (feetY - ground);        // follows the player walking toward / away from the camera
+        return null;
+      }
+      if(up > JUMP_DOWN) return null;              // still in the air
+      const T = t - air; air = null;
+      if(T < AIR_MIN_S || T > AIR_MAX_S) return null;   // a box glitch, not a jump
+      return { airTime:T, heightCm: Math.round(G * T * T / 8 * 100) };
+    },
   };
 }
 
@@ -198,6 +235,7 @@ export function createBallTracker({ scale = 720 } = {}){        // scale = frame
 
   return {
     reset(){ pts = []; lastSeen = -Infinity; rallyStart = null; rallies = 0; touches = 0; lastTouchT = -Infinity; rallyId = 0; log = []; },
+    cut(){ if(pts.length || rallyStart != null) endRally(); },     // scene cut / camera moving: close the rally
     update(dets, t){
       if(pts.length && t - lastSeen > RALLY_GAP_S) endRally();
       const b = pick(dets, t);

@@ -68,3 +68,17 @@ export function createRallyLog(){
     add(entry){ touches.push(entry); },
   };
 }
+
+// Beach-volleyball touch rules, checked before a touch is added to the rally:
+//   · a team has 3 hits; the block counts as one of them (beach rules), so a
+//     4th touch by one team is a fault;
+//   · one player may not touch twice in a row, except after their own block.
+// With detection errors these are POSSIBLE faults: shown as flags, not calls.
+export function touchFault(log, team, slot){
+  if(team === "?") return null;                         // teams need the court calibration
+  if(log.teamTouch(team) >= 4) return "four";
+  const last = log.last;
+  if(last && last.team === team && last.slot === slot && last.type !== "block") return "double";
+  return null;
+}
+export const FAULT_LABEL = { four:"4th touch?", double:"Double contact?" };

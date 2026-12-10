@@ -1,24 +1,29 @@
 // ============================================================================
 //  Game Tracker — live beach-volleyball analytics (lazy-loaded module).
-//  A fixed camera (or a recorded clip) feeds a MediaPipe person detector. The
-//  user taps the 4 court corners once; each player's feet (bottom of the box)
-//  are then mapped onto the court. Per player: ring, name tag, team (net side
-//  at the start, then kept by shirt colour), distance, speed, stamina and a
-//  coverage heatmap. People off the court (referee, spectators) are skipped.
+//  A camera (or a recorded clip) feeds a MediaPipe person detector. Tracking
+//  starts at once, in SCREEN MODE: rings, tags, ball, touches and shots, from
+//  image positions. Tapping the 4 court corners (any time, optional) adds
+//  COURT MODE: each player's feet (bottom of the box) are mapped onto the
+//  court for team (net side at the start, then kept by shirt colour),
+//  distance, speed and a coverage heatmap; people off the court
+//  (referee, spectators) are skipped. If the camera moves, the mapping no
+//  longer fits, so it is cleared until the user calibrates again.
 //  Ball: a trained model when models/models.json names one (analysis/ball/),
 //  the generic COCO "sports ball" class, and a colour + motion finder that
 //  needs no training (colour.js). Each touch is credited to the nearest
-//  player and named (serve, pass, dig, set, attack, block — shots.js); pose
-//  on a crop of that player grades the shot against the form model (form.js).
+//  player and named (serve, pass, dig, set, attack, block — shots.js), with
+//  beach touch-rule flags (4th touch, double contact); pose on a crop of that
+//  player grades the shot against the form model (form.js). Jumps per player
+//  (count, height from air time) work in both modes.
 //  mountGame(container) builds the UI; unmountGame() stops the camera.
 // ============================================================================
 
 import { createPersonDetector, createBallDetector, createImageLandmarker, getReference } from "../coach/coach.js";
 import { compareToReference } from "../coach/form.js";
 import { PALETTE as COLORS } from "../court/mapping.js";
-import { homography, project, createTracker, createBallTracker, onCourt, COURT_W, COURT_H, COURT_CORNERS, HEAT_W, HEAT_H } from "./track.js";
-import { findBallBlobs, colourSignature } from "./colour.js";
-import { classifyTouch, armShape, createRallyLog, SHOTS, SHOT_LABEL, FORM_MODEL } from "./shots.js";
+import { homography, project, projectSafe, createTracker, createJumpDetector, createBallTracker, onCourt, COURT_W, COURT_H, COURT_CORNERS, HEAT_W, HEAT_H } from "./track.js";
+import { findBallBlobs, colourSignature, backgroundChange } from "./colour.js";
+import { classifyTouch, armShape, createRallyLog, touchFault, SHOTS, SHOT_LABEL, FORM_MODEL, FAULT_LABEL } from "./shots.js";
 
 const CORNER_NAMES = ["near-left", "near-right", "far-right", "far-left"];
 const RING_M = 0.6;                 // ring radius on the sand, metres
@@ -27,6 +32,10 @@ const TEAM_COLOUR = { A:"#ff5c00", B:"#5c8cff" };
 // Small, distant players often score only 0.25–0.4. The court-boundary filter
 // removes people off the court, so a low cut-off is safe on court.
 const PERSON_MIN = 0.25;
+// Camera motion (share of background pixels that changed since the last frame).
+// The court mapping is only valid for a still camera, so while it moves the
+// court stats, ball touches and shots pause. A near-total change is a scene cut.
+const CAM_MOVING = 0.25, CAM_STILL = 0.12, SCENE_CUT = 0.65;
 
 let detector = null, ballDetector, poseImg, ball = createBallTracker(), flashes = [], labels = [];
 let stream = null, clipUrl = null, rafId = null, running = false;
@@ -34,6 +43,8 @@ let H = null, Hinv = null, taps = null, names = [], lastPanel = 0;
 let small = null, smallCtx = null, prevPix = null, prevPix2 = null, kSmall = 1, crop = null, cropCtx = null;
 let rallyId = 0, flow = [];         // flow: [{ id, A, B, shots:[] }] per rally
 let clipT0 = 0, lastCT = 0;         // clip time across loops (see gameTime)
+let camMoving = false, movingRun = 0, stillRun = 0, warnedMoving = false;
+const rings = new Map();            // slot → smoothed ring on screen { x, y, rx, ry }
 const tracker = createTracker(), rally = createRallyLog();
 const els = {};
 const ID = id => document.getElementById(id);
@@ -41,7 +52,7 @@ const ID = id => document.getElementById(id);
 function badge(text, live){ els.gameBadgeText.textContent = text; els.gameBadge.classList.toggle("live", !!live); }
 function setCue(type, msg){ els.gameCue.className = `form-cue ${type}`; els.gameCue.textContent = msg; }
 const nameOf = p => names[p.slot] || `P${p.slot + 1}`;
-const teamOf = p => p.team || (p.pos[0] < COURT_W / 2 ? "A" : "B");
+const teamOf = p => p.team || (H ? (p.pos[0] < COURT_W / 2 ? "A" : "B") : "?");   // "?": teams need the court
 
 // ---- Source (camera or clip) ----------------------------------------------
 async function startSource(file){
@@ -74,7 +85,7 @@ async function startSource(file){
     running = true; H = Hinv = null; tracker.reset(); resetGame();
     ball = createBallTracker({ scale:v.videoHeight });
     badge("Live", true);
-    startCalibration();
+    setCue("info", "Tracking players and the ball. Tap Calibrate court any time to add court stats: teams, distance, speed and the heatmap.");
     loop();
   }catch(err){
     console.error("Game source error", err);
@@ -99,7 +110,10 @@ function stopSource(){
     badge("Camera off", false);
   }
 }
-function resetGame(){ ball.reset(); rally.reset(); rallyId = 0; flow = []; flashes = []; labels = []; clipT0 = 0; lastCT = 0; }
+function resetGame(){
+  ball.reset(); rally.reset(); rallyId = 0; flow = []; flashes = []; labels = []; clipT0 = 0; lastCT = 0;
+  camMoving = false; movingRun = stillRun = 0; warnedMoving = false; rings.clear();
+}
 // Time for speeds and rallies. A clip uses its own time, so a slow device that
 // skips frames still measures true speeds; a looping clip keeps counting up.
 // A live camera uses the wall clock.
@@ -113,8 +127,8 @@ function gameTime(v, now){
 // ---- Calibration: tap the 4 court corners ----------------------------------
 function startCalibration(){
   taps = [];
-  if(clipUrl) els.gameVideo.pause();             // tap on a still frame
-  setCue("info", `Tap corner 1 of 4: ${CORNER_NAMES[0]} (the near sideline is the one closest to the camera).`);
+  if(clipUrl) els.gameVideo.pause();             // tap on a still frame; the clip plays on after the 4th tap
+  setCue("info", `Tap corner 1 of 4: ${CORNER_NAMES[0]} (the near sideline is the one closest to the camera). Pick a moment when the court is in view.`);
 }
 function onTap(e){
   if(!taps) return;
@@ -124,9 +138,10 @@ function onTap(e){
   const h = homography(taps, COURT_CORNERS);
   if(!h){ taps = []; setCue("warn", "Those 4 points do not form a court. Tap again, starting near-left."); return; }
   H = h; Hinv = homography(COURT_CORNERS, taps); taps = null;
-  tracker.reset(); resetGame();
+  camMoving = false; movingRun = stillRun = 0; rings.clear();
+  tracker.reset();                                 // screen-mode positions do not carry over to court metres
   if(clipUrl) els.gameVideo.play();
-  setCue("good", "Court set. Tracking players and the ball. Tap Calibrate court again if the camera moves.");
+  setCue("good", "Court set. Court stats are on. If the camera moves, they pause until you calibrate again.");
 }
 
 // ---- Main loop ---------------------------------------------------------------
@@ -137,7 +152,7 @@ function loop(){
     ctx.clearRect(0, 0, c.width, c.height);
     const s = c.width / (c.clientWidth || c.width);   // sizes below are in on-screen CSS px
     if(taps) drawTaps(ctx, s);
-    else if(H){
+    else {
       const now = performance.now(), t = gameTime(v, now);
       smallCtx.drawImage(v, 0, 0, small.width, small.height);
       const pix = smallCtx.getImageData(0, 0, small.width, small.height).data;
@@ -145,26 +160,38 @@ function loop(){
 
       const res = detector.detectForVideo(v, now);
       const cat = d => d.categories[0];
-      const people = res.detections.filter(d => cat(d).categoryName === "person" && cat(d).score >= PERSON_MIN)
-        .map(d => person(d.boundingBox)).filter(p => onCourt(p.court));
+      // court mode: everyone on the court; screen mode: the 4 clearest people
+      const people = H
+        ? res.detections.filter(d => cat(d).categoryName === "person" && cat(d).score >= PERSON_MIN)
+            .map(d => person(d.boundingBox, v)).filter(p => onCourt(p.court))
+        : res.detections.filter(d => cat(d).categoryName === "person" && cat(d).score >= 0.4)
+            .sort((a, b) => cat(b).score * b.boundingBox.height - cat(a).score * a.boundingBox.height)
+            .slice(0, 4).map(d => person(d.boundingBox, v));
       const sigs = people.map(p => colourSignature(pix, small.width, small.height, toSmall(p.box)));
-      const players = tracker.update(people.map(p => p.court), t, sigs);
+      updateCamera(backgroundChange(pix, prevPix, small.width, small.height, people.map(p => toSmall(p.box))));
+      const players = tracker.update(people.map(p => p.court), t, sigs, { frozen: camMoving || !H });
 
       // ball: model detections + the colour/motion finder (players' legs excluded)
       const modelBalls = (ballDetector ? ballDetector.detectForVideo(v, now).detections
         : res.detections.filter(d => cat(d).categoryName === "sports ball"))
         .map(d => { const bb = d.boundingBox; return { x:bb.originX + bb.width / 2, y:bb.originY + bb.height / 2, score:cat(d).score }; });
       const legs = people.map(p => { const b = toSmall(p.box); return { x:b.x, y:b.y + 0.45 * b.h, w:b.w, h:0.55 * b.h }; });
-      const colourBalls = findBallBlobs(pix, prevPix, small.width, small.height, { prev2:prevPix2, exclude:legs })
+      const colourBalls = camMoving ? [] : findBallBlobs(pix, prevPix, small.width, small.height, { prev2:prevPix2, exclude:legs })
         .map(bl => ({ x:bl.x * kSmall, y:bl.y * kSmall, score:bl.score * 0.8 }))
         .filter(cb => !modelBalls.some(m => Math.hypot(m.x - cb.x, m.y - cb.y) < 0.03 * v.videoHeight));
       prevPix2 = prevPix; prevPix = pix;
-      const b = ball.update(modelBalls.concat(colourBalls), t);
+      const b = ball.update(camMoving ? [] : modelBalls.concat(colourBalls), t);   // a panning camera moves the ball in the image too
 
       const seen = players.filter(p => p.visible).map(p => ({ p, det:nearest(people, p.pos) })).filter(x => x.det);
+      for(const { p, det:{ box } } of seen){        // jumps: feet leaving the ground in the image (needs a still camera)
+        p.jd = p.jd || createJumpDetector();
+        if(camMoving){ p.jd.reset(); continue; }
+        const j = p.jd.update(box.originY + box.height, box.height, t);
+        if(j){ p.jumps = (p.jumps || 0) + 1; p.maxJumpCm = Math.max(p.maxJumpCm || 0, j.heightCm); }
+      }
       if(b.touch) onTouch(v, seen, b.touch, t);
-      drawCourt(ctx, s);
-      for(const p of players.filter(p => p.visible)) drawRing(ctx, p, s);
+      if(H && !camMoving) drawCourt(ctx, s);
+      for(const { p, det } of seen) drawRing(ctx, p, det.box, s);
       for(const { p, det } of seen) drawTag(ctx, p, det.head, t, s);
       drawBall(ctx, b.ball, t, s);
       if(now - lastPanel > 250){ lastPanel = now; renderPanel(players); }   // panel refresh: wall clock
@@ -172,10 +199,31 @@ function loop(){
   }
   rafId = requestAnimationFrame(loop);
 }
-// Feet = bottom-centre of the box (pixels → court metres); head = top-centre.
-function person(b){
-  const x = b.originX + b.width / 2;
-  return { court:project(H, x, b.originY + b.height), head:{ x, y:b.originY }, box:b };
+function updateCamera(change){
+  if(change > SCENE_CUT){ ball.cut(); rally.reset(); }       // an edit cut: the rally is over
+  movingRun = change > CAM_MOVING ? movingRun + 1 : 0;
+  stillRun = change < CAM_STILL ? stillRun + 1 : 0;
+  if(!camMoving && movingRun >= 2){
+    camMoving = true; ball.cut();
+    badge("Camera moving", false);
+    if(H){                                         // the taps no longer match the court
+      H = Hinv = null;
+      setCue("warn", "The camera moved, so the court calibration no longer fits and was cleared. Players, ball and shots go on. Tap Calibrate court again when the camera is still.");
+    } else if(!warnedMoving){
+      setCue("info", "The camera is moving. Ball touches and shots pause until it is still. For court stats, film from a tripod at the sideline.");
+    }
+    warnedMoving = true;
+  } else if(camMoving && stillRun >= 15){
+    camMoving = false; badge("Live", true);
+  }
+}
+// Feet = bottom-centre of the box; head = top-centre. Court mode maps the feet
+// to court metres; screen mode uses image position, in units of 1/10 of the
+// frame height (about metre-sized steps, so the tracker's gates still fit).
+function person(b, v){
+  const x = b.originX + b.width / 2, fy = b.originY + b.height;
+  const court = H ? project(H, x, fy) : [x / v.videoHeight * 10, fy / v.videoHeight * 10];
+  return { court, head:{ x, y:b.originY }, box:b };
 }
 function nearest(people, pos){
   let best = null, bd = 1.5;
@@ -200,14 +248,15 @@ function onTouch(v, seen, at, t){
   if(!shooter) return;
   const { p, det } = shooter, team = teamOf(p);
   const id = ball.state.rallyId;
-  if(id !== rallyId){ rallyId = id; rally.reset(); flow.push({ id, A:0, B:0, shots:[] }); if(flow.length > 30) flow.shift(); }
-  const lm = cropPose(v, det.box);
+  if(id !== rallyId){ rallyId = id; rally.reset(); flow.push({ id, A:0, B:0, "?":0, shots:[] }); if(flow.length > 30) flow.shift(); }
+  const lm = cropPose(v, det.box);                  // null unless the pose is clear enough to grade
   const shot = classifyTouch({ first: at.first, teamTouch: rally.teamTouch(team), x: p.pos[0], shape: armShape(lm),
     vIn: at.vIn, vOut: at.vOut, prev: rally.last, team });
-  rally.add({ team, type:shot.type, t, slot:p.slot });
+  const fault = touchFault(rally, team, p.slot);    // checked before this touch joins the rally
+  rally.add({ team, type:shot.type, t, slot:p.slot, fault });
   p.touches++;
   p.shots = p.shots || {}; p.shots[shot.type] = (p.shots[shot.type] || 0) + 1;
-  const cur = flow[flow.length - 1]; if(cur){ cur[team]++; cur.shots.push(shot.type); }
+  const cur = flow[flow.length - 1]; if(cur){ cur[team]++; cur.shots.push(shot.type); if(fault) cur.fault = true; }
   let grade = null;
   const model = FORM_MODEL[shot.type];
   if(lm && model){
@@ -216,19 +265,22 @@ function onTouch(v, seen, at, t){
     if(grade){ (p.form = p.form || []).push(grade.score); p.lastFix = grade.fixes[0] ? grade.fixes[0].text : null; }
   }
   labels = labels.filter(l => l.slot !== p.slot);
-  labels.push({ slot:p.slot, text: SHOT_LABEL[shot.type] + (grade ? ` · ${grade.score}%` : ""), until:t + 1.5 });
+  labels.push({ slot:p.slot, text: SHOT_LABEL[shot.type] + (grade ? ` · ${grade.score}%` : "") + (fault ? ` · ${FAULT_LABEL[fault]}` : ""),
+    fault: !!fault, until:t + 1.5 });
 }
 // Pose on a crop of one player: full-court players are too small for whole-frame pose.
 function cropPose(v, b){
   if(!poseImg) return null;
   const pad = 0.15, x = Math.max(0, b.originX - pad * b.width), y = Math.max(0, b.originY - pad * b.height);
   const w = Math.min(v.videoWidth - x, b.width * (1 + 2 * pad)), h = Math.min(v.videoHeight - y, b.height * (1 + 2 * pad));
-  if(w < 4 || h < 4) return null;
+  if(h < 110) return null;                         // too few pixels for a pose worth grading
   crop.height = 256; crop.width = Math.max(1, Math.round(w * 256 / h));
   cropCtx.drawImage(v, x, y, w, h, 0, 0, crop.width, crop.height);
   try{
     const lm = poseImg.detect(crop).landmarks?.[0];
-    if(lm){ lm.aspect = crop.width / crop.height; return lm; }
+    // grade only a clear pose: the key joints must be seen well, not guessed
+    const key = [11, 12, 13, 14, 15, 16, 23, 24, 25, 26];
+    if(lm && key.reduce((a, i) => a + (lm[i].visibility ?? 0), 0) / key.length >= 0.6){ lm.aspect = crop.width / crop.height; return lm; }
   }catch(e){ console.warn("pose on crop failed", e); }
   return null;
 }
@@ -245,18 +297,22 @@ function drawTaps(ctx, s){
   ctx.restore();
 }
 function drawCourt(ctx, s){                       // faint outline + net line confirm the calibration
+  const pts = COURT_CORNERS.map(([x, y]) => projectSafe(Hinv, x, y));
+  const n0 = projectSafe(Hinv, COURT_W / 2, 0), n1 = projectSafe(Hinv, COURT_W / 2, COURT_H);
+  if(pts.some(q => !q) || !n0 || !n1) return;     // part of the court behind the camera: don't draw garbage
   ctx.save(); ctx.strokeStyle = "rgba(255,255,255,.35)"; ctx.lineWidth = 1.5 * s;
   ctx.beginPath();
-  COURT_CORNERS.forEach(([x, y], i) => { const [px, py] = project(Hinv, x, y); i ? ctx.lineTo(px, py) : ctx.moveTo(px, py); });
+  pts.forEach(([px, py], i) => i ? ctx.lineTo(px, py) : ctx.moveTo(px, py));
   ctx.closePath(); ctx.stroke();
-  ctx.setLineDash([8 * s, 8 * s]); ctx.beginPath();
-  ctx.moveTo(...project(Hinv, COURT_W / 2, 0)); ctx.lineTo(...project(Hinv, COURT_W / 2, COURT_H)); ctx.stroke();
+  ctx.setLineDash([8 * s, 8 * s]); ctx.beginPath(); ctx.moveTo(...n0); ctx.lineTo(...n1); ctx.stroke();
   ctx.restore();
 }
 function drawBall(ctx, at, t, s){
   const { trail } = ball.state;
   ctx.save(); ctx.lineCap = "round";
+  const maxGap = 0.12 * ctx.canvas.height;
   for(let i = 1; i < trail.length; i++){                     // fading trail, newest brightest
+    if(Math.hypot(trail[i].x - trail[i - 1].x, trail[i].y - trail[i - 1].y) > maxGap) continue;   // no jumps across the screen
     ctx.strokeStyle = `rgba(255,255,255,${0.15 + 0.6 * i / trail.length})`; ctx.lineWidth = 3 * s;
     ctx.beginPath(); ctx.moveTo(trail[i - 1].x, trail[i - 1].y); ctx.lineTo(trail[i].x, trail[i].y); ctx.stroke();
   }
@@ -276,29 +332,40 @@ function drawBall(ctx, at, t, s){
   }
   ctx.restore();
 }
-function ringPath(ctx, [cx, cy], r){
-  ctx.beginPath();
-  for(let i = 0; i <= 48; i++){
-    const a = i / 48 * Math.PI * 2, [x, y] = project(Hinv, cx + r * Math.cos(a), cy + r * Math.sin(a));
-    i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
-  }
+// Ring under the player, drawn on screen: centred on the feet in the image and
+// sized from the player's own height, so it always sits under the player, even
+// when the court mapping is off. The court mapping (when the camera is still)
+// only sets how flat the ellipse is. Smoothed per player against jitter.
+function ringFlatness(p){
+  if(camMoving || !Hinv) return 0.3;
+  const c = projectSafe(Hinv, p.pos[0], p.pos[1]);
+  const ex = projectSafe(Hinv, p.pos[0] + RING_M, p.pos[1]), ey = projectSafe(Hinv, p.pos[0], p.pos[1] + RING_M);
+  if(!c || !ex || !ey) return 0.3;
+  const w = Math.hypot(ex[0] - c[0], ex[1] - c[1]), h = Math.abs(ey[1] - c[1]) + Math.abs(ex[1] - c[1]);
+  return w > 0 ? Math.min(0.55, Math.max(0.18, h / w)) : 0.3;
 }
-function drawRing(ctx, p, s){
+function drawRing(ctx, p, box, s){
+  const target = { x:box.originX + box.width / 2, y:box.originY + box.height, rx:0.33 * box.height };
+  target.ry = target.rx * ringFlatness(p);
+  let r = rings.get(p.slot);
+  if(!r || Math.hypot(r.x - target.x, r.y - target.y) > box.height){ r = { ...target }; rings.set(p.slot, r); }
+  else for(const k of ["x", "y", "rx", "ry"]) r[k] += 0.4 * (target[k] - r[k]);
   const col = COLORS[p.slot % COLORS.length];
-  ctx.save(); ctx.strokeStyle = col; ctx.shadowColor = col; ctx.shadowBlur = 14 * s;
-  ctx.lineWidth = 3.5 * s; ringPath(ctx, p.pos, RING_M); ctx.stroke();
-  ctx.globalAlpha = 0.55; ctx.lineWidth = 1.5 * s; ringPath(ctx, p.pos, RING_M * 0.6); ctx.stroke();
+  ctx.save(); ctx.strokeStyle = col; ctx.shadowColor = col; ctx.shadowBlur = 12 * s;
+  ctx.lineWidth = 3 * s; ctx.beginPath(); ctx.ellipse(r.x, r.y, r.rx, r.ry, 0, 0, Math.PI * 2); ctx.stroke();
+  ctx.globalAlpha = 0.5; ctx.lineWidth = 1.5 * s;
+  ctx.beginPath(); ctx.ellipse(r.x, r.y, r.rx * 0.62, r.ry * 0.62, 0, 0, Math.PI * 2); ctx.stroke();
   ctx.restore();
 }
 function drawTag(ctx, p, head, t, s){
   const col = COLORS[p.slot % COLORS.length], team = p.team ? `${p.team} · ` : "";
-  const name = team + nameOf(p), sta = String(Math.round(p.stamina));
+  const name = team + nameOf(p), sta = p.jumps ? `↑${p.jumps}` : "";
   ctx.save();
   const f = 13 * s; ctx.font = `600 ${f}px Inter, system-ui, sans-serif`;
   const w = ctx.measureText(name).width + ctx.measureText(sta).width + 30 * s, h = f + 16 * s;
   const x = head.x - w / 2, y = head.y - h - 18 * s;
   ctx.fillStyle = "rgba(12,13,17,.78)"; ctx.fillRect(x, y, w, h);
-  ctx.fillStyle = col; ctx.fillRect(x, y + h - 3 * s, w * p.stamina / 100, 3 * s);   // stamina bar
+  ctx.fillStyle = col; ctx.fillRect(x, y + h - 3 * s, w, 3 * s);
   ctx.fillStyle = "#fff"; ctx.textBaseline = "middle"; ctx.fillText(name, x + 8 * s, y + h / 2 - 1 * s);
   ctx.fillStyle = col; ctx.textAlign = "right"; ctx.fillText(sta, x + w - 8 * s, y + h / 2 - 1 * s);
   ctx.beginPath(); ctx.moveTo(head.x - 6 * s, y + h); ctx.lineTo(head.x + 6 * s, y + h); ctx.lineTo(head.x, y + h + 8 * s); ctx.fill();
@@ -306,7 +373,7 @@ function drawTag(ctx, p, head, t, s){
   if(label){
     ctx.textAlign = "center"; ctx.font = `700 ${12 * s}px Inter, system-ui, sans-serif`;
     const lw = ctx.measureText(label.text).width + 14 * s;
-    ctx.fillStyle = "#ff5c00"; ctx.fillRect(head.x - lw / 2, y - 22 * s, lw, 18 * s);
+    ctx.fillStyle = label.fault ? "#f5c14f" : "#ff5c00"; ctx.fillRect(head.x - lw / 2, y - 22 * s, lw, 18 * s);
     ctx.fillStyle = "#0a0a0a"; ctx.fillText(label.text.toUpperCase(), head.x, y - 13 * s);
   }
   ctx.restore();
@@ -320,15 +387,18 @@ function renderPanel(players){
     const form = p.form && p.form.length ? Math.round(p.form.reduce((a, b) => a + b, 0) / p.form.length) : null;
     return `<div class="game-player${p.visible ? "" : " lost"}" style="--pc:${col}">
       <div class="gp-top"><b>${escapeHtml(nameOf(p))}</b>${p.team ? `<span class="gp-team" style="--tc:${TEAM_COLOUR[p.team]}">Team ${p.team}</span>` : ""}
-        <span class="micro">Stamina</span><strong>${Math.round(p.stamina)}</strong></div>
-      <div class="gp-bar"><i style="width:${p.stamina}%"></i></div>
-      <div class="gp-foot micro"><span>Move ${p.dist.toFixed(1)} m</span><span>${kmh(p.speed)} km/h · max ${kmh(p.maxSpeed)}</span><span>Touches ${p.touches}</span></div>
+        <span class="micro">Jumps</span><strong>${p.jumps || 0}</strong></div>
+      <div class="gp-foot micro"><span>Max jump ${p.maxJumpCm ? `≈ ${p.maxJumpCm} cm` : "—"}</span><span>Touches ${p.touches}</span>
+        ${H || p.dist ? `<span>Move ${p.dist.toFixed(1)} m</span><span>${kmh(p.speed)} km/h · max ${kmh(p.maxSpeed)}</span>` : ""}</div>
       ${shots ? `<div class="gp-shots micro">${shots}</div>` : ""}
       ${form != null ? `<div class="gp-form"><b>Form ${form}%</b>${p.lastFix ? ` · ${escapeHtml(p.lastFix)}` : ""}</div>` : ""}</div>`;
   }).join("") : `<div class="empty-state">No players on the court yet.</div>`;
   const bs = ball.state;
   const n = bs.rallies + (bs.active ? 1 : 0);
-  els.gameRally.innerHTML = `<b>${n}</b> ${n === 1 ? "rally" : "rallies"} · <b>${bs.touches}</b> ${bs.touches === 1 ? "touch" : "touches"} this rally
+  const last = rally.last, poss = last && last.team !== "?" ? ` · Team ${last.team} touch <b>${rally.teamTouch(last.team) - 1}</b> of 3` : "";
+  const faults = rally.touches.filter(x => x.fault).map(x => FAULT_LABEL[x.fault]);
+  els.gameRally.innerHTML = `<b>${n}</b> ${n === 1 ? "rally" : "rallies"} · <b>${bs.touches}</b> ${bs.touches === 1 ? "touch" : "touches"} this rally${poss}
+    ${faults.length ? `<span class="gp-fault">Possible fault: ${faults.join(", ")}</span>` : ""}
     <span class="micro">Ball: ${ballDetector ? "trained model" : "colour + motion finder and generic detector"}${poseImg ? " · shots graded with pose" : ""}</span>`;
   drawMap(players);
   drawFlow();
@@ -348,6 +418,12 @@ function drawMap(players){
   const ctx = c.getContext("2d"), k = c.width / (COURT_W + 2);
   const m = (x, y) => [(x + 1) * k, (COURT_H + 1 - y) * k];
   ctx.clearRect(0, 0, c.width, c.height);
+  if(!H){                                          // screen mode: no court positions to show
+    ctx.strokeStyle = "rgba(255,255,255,.25)"; ctx.lineWidth = dpr; ctx.strokeRect(...m(0, COURT_H), COURT_W * k, COURT_H * k);
+    ctx.fillStyle = "rgba(255,255,255,.55)"; ctx.font = `${11 * dpr}px Inter, sans-serif`; ctx.textAlign = "center";
+    ctx.fillText("Calibrate court to see positions and coverage", c.width / 2, c.height / 2);
+    return;
+  }
   for(const team of ["A", "B"]){
     const heat = new Float32Array(HEAT_W * HEAT_H);
     players.filter(p => p.team === team).forEach(p => p.heat.forEach((v, i) => { heat[i] += v; }));
@@ -396,7 +472,7 @@ function gameHTML(){
   return `
   <div class="page-hero">
     <div><p class="eyebrow"><span class="dot"></span> Computer vision · Beach game</p><h2>Game Tracker</h2>
-    <p>Point a <b>fixed camera</b> at the court, or load a clip. Tap the 4 court corners once. Every player gets a ring, a name tag, a team, distance, speed and a coverage heatmap. Each ball touch is named — serve, pass, dig, set, attack, block — and graded against the form model. All on-device; nothing leaves your browser.</p></div>
+    <p>Start the camera or load a clip: players and the ball are tracked at once, and each ball touch is named — serve, pass, dig, set, attack, block — and graded against the form model. For teams, distance, speed and the coverage heatmap, put the camera on a tripod and tap <b>Calibrate court</b>. All on-device; nothing leaves your browser.</p></div>
     <span class="route-chip">Live game analytics</span>
   </div>
   <div class="game-layout">
@@ -423,10 +499,10 @@ function gameHTML(){
       <p class="micro">Court map · coverage heatmap <span class="team-key"><i style="--tc:${TEAM_COLOUR.A}"></i>A <i style="--tc:${TEAM_COLOUR.B}"></i>B</span></p>
       <canvas class="game-map" id="gameMap"></canvas>
       <div class="game-rally" id="gameRally"></div>
-      <p class="micro">Match flow · touches per rally (A up, B down)</p>
+      <p class="micro">Rally length · touches per team (A up, B down)</p>
       <canvas class="game-flow" id="gameFlow"></canvas>
       <div class="game-players" id="gamePlayers"><div class="empty-state">No players on the court yet.</div></div>
-      <p class="coach-note">Teams: the two players who start on the left half of the court map are team A. Shot names come from the rally order (serve, then 1-2-3 per team) and, when the player is clear enough, their arm position. Stamina is an estimate from movement only, not a medical measure.</p>
+      <p class="coach-note">Court stats need a calibrated, still camera. Teams: the two players who start on the left half of the court map are team A. Shot names come from the rally order (serve, then 1-2-3 per team) and, when the player is clear enough, their arm position. Touch-rule flags (4th touch, double contact) are possible faults for review, not calls. Jump height is estimated from air time.</p>
     </div>
   </div>`;
 }
@@ -440,7 +516,7 @@ export function mountGame(container){
   els.calibrate.addEventListener("click", startCalibration);
   els.resetStats.addEventListener("click", () => {
     tracker.resetStats(); resetGame();
-    tracker.players.forEach(p => { p.shots = {}; p.form = []; p.lastFix = null; });
+    tracker.players.forEach(p => { p.shots = {}; p.form = []; p.lastFix = null; p.jumps = 0; p.maxJumpCm = 0; if(p.jd) p.jd.reset(); });
     renderPanel(tracker.players);
   });
   els.stopCam.addEventListener("click", stopSource);
