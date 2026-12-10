@@ -1,7 +1,8 @@
 // ============================================================================
 //  Game tracking — pure logic for the live game overlay (no DOM, Node-testable).
 //  Court homography from 4 tapped corners, a 4-player tracker on the court
-//  plane, per-player movement stats (distance + stamina), and a ball tracker
+//  plane (helped by shirt colours), teams by net side, per-player movement
+//  stats (distance, speed, stamina, coverage heatmap), and a ball tracker
 //  (rallies + touches).
 // ============================================================================
 
@@ -16,6 +17,10 @@ const MAX_SPEED = 9;            // m/s; faster than this is a tracking jump, not
 const DRAIN = v => 0.1 * v + 0.15 * v * v;      // points per second at speed v (m/s)
 const RECOVER = 0.08;           // points per second while standing
 const REST_S = 1;               // seconds without a step before recovery starts
+const APPEAR_W = 3;             // metres of extra cost for a fully different shirt colour
+const SIG_SMOOTH = 0.1;         // EMA weight of the newest shirt-colour signature
+const TEAM_SAMPLES = 30;        // frames on court before a team is fixed
+export const HEAT_W = 32, HEAT_H = 16;   // coverage grid: 0.5 m cells
 
 // ---- Homography -------------------------------------------------------------
 // 3×3 matrix (row-major, 9 numbers) that maps the 4 src points onto the 4 dst
@@ -57,12 +62,17 @@ export const onCourt = ([x, y], margin = 1) =>
 // ---- Tracker ----------------------------------------------------------------
 // update(feet, t): feet = on-court foot points in metres, t = time in seconds.
 // Each player keeps a fixed slot (0..3) so names stay on the same person. When
-// all 4 slots are taken, a new detection goes to the nearest unseen player.
+// all 4 slots are taken, a new detection goes to the unseen player with the
+// closest shirt colour (and position). Teams: the 2 players who start on the
+// near-left half are team A, the other 2 team B. Teams then follow the players,
+// so they survive side switches.
+const simOf = (a, b) => { if(!a || !b) return null; let s = 0; for(let i = 0; i < a.length; i++) s += Math.sqrt(a[i] * b[i]); return s; };
 export function createTracker(){
   let players = [];
 
   function newPlayer(pos, t){
-    return { slot:players.length, pos, seen:t, anchor:pos, anchorT:t, dist:0, stamina:100, touches:0, visible:true };
+    return { slot:players.length, pos, seen:t, anchor:pos, anchorT:t, dist:0, stamina:100, touches:0, visible:true,
+      speed:0, maxSpeed:0, sig:null, team:null, sumX:0, n:0, heat:new Float32Array(HEAT_W * HEAT_H) };
   }
   function move(p, f, t){
     const dt = t - p.seen;
@@ -70,45 +80,69 @@ export function createTracker(){
     const d = Math.hypot(p.pos[0] - p.anchor[0], p.pos[1] - p.anchor[1]);
     if(d >= STEP_M){
       const span = t - p.anchorT, v = span > 0 ? d / span : Infinity;
-      if(v <= MAX_SPEED){ p.dist += d; p.stamina -= DRAIN(v) * span; }
+      if(v <= MAX_SPEED){ p.dist += d; p.stamina -= DRAIN(v) * span; p.speed = v; p.maxSpeed = Math.max(p.maxSpeed, v); }
       p.anchor = p.pos; p.anchorT = t;
     } else if(t - p.anchorT > REST_S && dt > 0){
-      p.stamina += RECOVER * dt;
+      p.stamina += RECOVER * dt; p.speed = 0;
     }
     p.stamina = Math.max(0, Math.min(100, p.stamina));
     p.seen = t; p.visible = true;
   }
   function jump(p, f, t){                        // re-acquired far away: no distance counted
-    p.pos = f; p.anchor = f; p.anchorT = t; p.seen = t; p.visible = true;
+    p.pos = f; p.anchor = f; p.anchorT = t; p.seen = t; p.visible = true; p.speed = 0;
+  }
+  function observe(p, sig){                      // per visible frame: colour, side, coverage
+    if(sig) p.sig = p.sig ? p.sig.map((v, i) => v + SIG_SMOOTH * (sig[i] - v)) : Float32Array.from(sig);
+    p.sumX += p.pos[0]; p.n++;
+    const gx = Math.floor(p.pos[0] / COURT_W * HEAT_W), gy = Math.floor(p.pos[1] / COURT_H * HEAT_H);
+    if(gx >= 0 && gx < HEAT_W && gy >= 0 && gy < HEAT_H) p.heat[gy * HEAT_W + gx]++;
+  }
+  function assignTeams(){
+    if(players.every(p => p.team)) return;
+    const ready = players.filter(p => p.n >= TEAM_SAMPLES);
+    if(players.length === MAX_PLAYERS && ready.length === MAX_PLAYERS){
+      [...players].sort((a, b) => a.sumX / a.n - b.sumX / b.n).forEach((p, i) => { p.team = i < 2 ? "A" : "B"; });
+    } else if(players.length < MAX_PLAYERS){                // practice with fewer players: by side
+      ready.forEach(p => { if(!p.team) p.team = p.sumX / p.n < COURT_W / 2 ? "A" : "B"; });
+    }
   }
 
   return {
     get players(){ return players; },
     reset(){ players = []; },
-    resetStats(){ players.forEach(p => { p.dist = 0; p.stamina = 100; p.touches = 0; }); },
-    update(feet, t){
+    resetStats(){ players.forEach(p => { p.dist = 0; p.stamina = 100; p.touches = 0; p.maxSpeed = 0; p.heat.fill(0); }); },
+    // feet: on-court foot points (m); sigs: shirt signatures in the same order (optional)
+    update(feet, t, sigs = []){
       players.forEach(p => { p.visible = false; });
       const pairs = [];
       players.forEach((p, pi) => feet.forEach((f, fi) => {
         const d = Math.hypot(f[0] - p.pos[0], f[1] - p.pos[1]);
-        if(d < MATCH_M + 2 * (t - p.seen)) pairs.push([d, pi, fi]);   // radius grows while unseen
+        if(d >= MATCH_M + 2 * (t - p.seen)) return;                  // radius grows while unseen
+        const sim = simOf(p.sig, sigs[fi]);
+        // the longer a player is unseen, the less position says and the more the shirt colour does
+        pairs.push([d + (sim == null ? 0 : (APPEAR_W + 3 * (t - p.seen)) * (1 - sim)), pi, fi]);
       }));
       pairs.sort((a, b) => a[0] - b[0]);
-      const left = new Set(feet.keys());
+      const left = new Set(feet.keys()), got = new Map();
       for(const [, pi, fi] of pairs){
         if(players[pi].visible || !left.has(fi)) continue;
-        move(players[pi], feet[fi], t); left.delete(fi);
+        const p = players[pi], far = Math.hypot(feet[fi][0] - p.pos[0], feet[fi][1] - p.pos[1]) > MATCH_M;
+        (far ? jump : move)(p, feet[fi], t);          // re-found far away: snap, don't smooth or count distance
+        left.delete(fi); got.set(p, fi);
       }
       for(const fi of left){
-        if(players.length < MAX_PLAYERS){ players.push(newPlayer(feet[fi], t)); continue; }
+        if(players.length < MAX_PLAYERS){ const p = newPlayer(feet[fi], t); players.push(p); got.set(p, fi); continue; }
         let best = null, bd = Infinity;
         for(const p of players){
           if(p.visible) continue;
-          const d = Math.hypot(feet[fi][0] - p.pos[0], feet[fi][1] - p.pos[1]);
-          if(d < bd){ bd = d; best = p; }
+          const sim = simOf(p.sig, sigs[fi]);
+          const cost = Math.hypot(feet[fi][0] - p.pos[0], feet[fi][1] - p.pos[1]) / 5 + (sim == null ? 0 : 2 * (1 - sim));
+          if(cost < bd){ bd = cost; best = p; }
         }
-        if(best) jump(best, feet[fi], t);
+        if(best){ jump(best, feet[fi], t); got.set(best, fi); }
       }
+      for(const [p, fi] of got) observe(p, sigs[fi]);
+      assignTeams();
       return players;
     }
   };
@@ -127,10 +161,12 @@ const STATIC_S = 0.5, STATIC_IGNORE_S = 5;
 export function createBallTracker({ scale = 720 } = {}){        // scale = frame height in px
   const vmin = 0.15 * scale;                                    // px/s below which motion is noise
   let pts = [], lastSeen = -Infinity, rallyStart = null, rallies = 0, touches = 0, lastTouchT = -Infinity;
-  let ignored = [];                                             // [{ x, y, until }] still objects
+  let ignored = [], rallyId = 0, log = [];                      // still objects; finished rallies
 
   function endRally(){
-    if(rallyStart != null && lastSeen - rallyStart >= MIN_RALLY_S) rallies++;
+    if(rallyStart != null && lastSeen - rallyStart >= MIN_RALLY_S){
+      rallies++; log.push({ id:rallyId, start:rallyStart, end:lastSeen, touches });
+    }
     rallyStart = null; touches = 0; pts = [];
   }
   function pick(dets, t){
@@ -156,17 +192,18 @@ export function createBallTracker({ scale = 720 } = {}){        // scale = frame
     const fallToRise = v1.y > vmin && v2.y < -vmin;             // image y grows downward
     const sideFlip = v1.x * v2.x < 0 && Math.abs(v1.x) > vmin && Math.abs(v2.x) > vmin;
     const speedUp = s2 > 2 * s1 && s2 > 3 * vmin;
-    return (fallToRise || sideFlip || speedUp) && m.t - lastTouchT > TOUCH_MIN_GAP_S ? m : null;
+    if(!(fallToRise || sideFlip || speedUp) || m.t - lastTouchT <= TOUCH_MIN_GAP_S) return null;
+    return { x:m.x, y:m.y, t:m.t, vIn:v1, vOut:v2, first: touches === 0 };   // velocities in px/s
   }
 
   return {
-    reset(){ pts = []; lastSeen = -Infinity; rallyStart = null; rallies = 0; touches = 0; lastTouchT = -Infinity; },
+    reset(){ pts = []; lastSeen = -Infinity; rallyStart = null; rallies = 0; touches = 0; lastTouchT = -Infinity; rallyId = 0; log = []; },
     update(dets, t){
       if(pts.length && t - lastSeen > RALLY_GAP_S) endRally();
       const b = pick(dets, t);
       let touch = null;
       if(b){
-        if(rallyStart == null) rallyStart = t;
+        if(rallyStart == null){ rallyStart = t; rallyId++; }
         pts.push({ x:b.x, y:b.y, t }); lastSeen = t;
         while(pts.length > 2 && t - pts[0].t > TRAIL_S) pts.shift();
         const old = pts.filter(p => t - p.t >= STATIC_S);
@@ -182,7 +219,7 @@ export function createBallTracker({ scale = 720 } = {}){        // scale = frame
     },
     get state(){
       // a rally counts once it has lasted MIN_RALLY_S, so a still false detection never shows as one
-      return { rallies, active: rallyStart != null && lastSeen - rallyStart >= MIN_RALLY_S, touches, trail: pts };
+      return { rallies, active: rallyStart != null && lastSeen - rallyStart >= MIN_RALLY_S, touches, trail: pts, rallyId, log };
     },
   };
 }
