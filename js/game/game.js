@@ -1,31 +1,47 @@
 // ============================================================================
-//  Game Tracker — live beach-volleyball overlay (lazy-loaded module).
+//  Game Tracker — live beach-volleyball analytics (lazy-loaded module).
 //  A fixed camera (or a recorded clip) feeds a MediaPipe person detector. The
 //  user taps the 4 court corners once; each player's feet (bottom of the box)
-//  are then mapped onto the court to draw rings, name tags, a court map,
-//  distance and stamina. People off the court (referee, spectators) are skipped.
-//  The ball is tracked too (rallies, touches, who touched it): from our own
-//  trained model when models/models.json names one (analysis/ball/), else
-//  from the detector's generic COCO "sports ball" class.
+//  are then mapped onto the court. Per player: ring, name tag, team (net side
+//  at the start, then kept by shirt colour), distance, speed, stamina and a
+//  coverage heatmap. People off the court (referee, spectators) are skipped.
+//  Ball: a trained model when models/models.json names one (analysis/ball/),
+//  the generic COCO "sports ball" class, and a colour + motion finder that
+//  needs no training (colour.js). Each touch is credited to the nearest
+//  player and named (serve, pass, dig, set, attack, block — shots.js); pose
+//  on a crop of that player grades the shot against the form model (form.js).
 //  mountGame(container) builds the UI; unmountGame() stops the camera.
 // ============================================================================
 
-import { createPersonDetector, createBallDetector } from "../coach/coach.js";
+import { createPersonDetector, createBallDetector, createImageLandmarker, getReference } from "../coach/coach.js";
+import { compareToReference } from "../coach/form.js";
 import { PALETTE as COLORS } from "../court/mapping.js";
-import { homography, project, createTracker, createBallTracker, onCourt, COURT_W, COURT_H, COURT_CORNERS } from "./track.js";
+import { homography, project, createTracker, createBallTracker, onCourt, COURT_W, COURT_H, COURT_CORNERS, HEAT_W, HEAT_H } from "./track.js";
+import { findBallBlobs, colourSignature } from "./colour.js";
+import { classifyTouch, armShape, createRallyLog, SHOTS, SHOT_LABEL, FORM_MODEL } from "./shots.js";
 
 const CORNER_NAMES = ["near-left", "near-right", "far-right", "far-left"];
 const RING_M = 0.6;                 // ring radius on the sand, metres
+const SMALL_W = 320;                // width of the small frame copy for colour work
+const TEAM_COLOUR = { A:"#ff5c00", B:"#5c8cff" };
+// Small, distant players often score only 0.25–0.4. The court-boundary filter
+// removes people off the court, so a low cut-off is safe on court.
+const PERSON_MIN = 0.25;
 
-let detector = null, ballDetector, ball = createBallTracker(), flashes = [], stream = null, clipUrl = null, rafId = null, running = false;
+let detector = null, ballDetector, poseImg, ball = createBallTracker(), flashes = [], labels = [];
+let stream = null, clipUrl = null, rafId = null, running = false;
 let H = null, Hinv = null, taps = null, names = [], lastPanel = 0;
-const tracker = createTracker();
+let small = null, smallCtx = null, prevPix = null, prevPix2 = null, kSmall = 1, crop = null, cropCtx = null;
+let rallyId = 0, flow = [];         // flow: [{ id, A, B, shots:[] }] per rally
+let clipT0 = 0, lastCT = 0;         // clip time across loops (see gameTime)
+const tracker = createTracker(), rally = createRallyLog();
 const els = {};
 const ID = id => document.getElementById(id);
 
 function badge(text, live){ els.gameBadgeText.textContent = text; els.gameBadge.classList.toggle("live", !!live); }
 function setCue(type, msg){ els.gameCue.className = `form-cue ${type}`; els.gameCue.textContent = msg; }
 const nameOf = p => names[p.slot] || `P${p.slot + 1}`;
+const teamOf = p => p.team || (p.pos[0] < COURT_W / 2 ? "A" : "B");
 
 // ---- Source (camera or clip) ----------------------------------------------
 async function startSource(file){
@@ -35,6 +51,7 @@ async function startSource(file){
     badge("Loading model…", false); setCue("info", "Loading the player detection model…");
     if(!detector) detector = await createPersonDetector();
     if(ballDetector === undefined) ballDetector = await createBallDetector();   // null = not shipped
+    if(poseImg === undefined) poseImg = await createImageLandmarker().catch(() => null);   // shot grading is optional
     const v = els.gameVideo;
     if(file){
       clipUrl = URL.createObjectURL(file);
@@ -48,10 +65,14 @@ async function startSource(file){
     if(!v.isConnected){ stopSource(); return; }  // user left the page while loading
     els.gameCanvas.width = v.videoWidth; els.gameCanvas.height = v.videoHeight;
     els.gameStage.style.aspectRatio = `${v.videoWidth} / ${v.videoHeight}`;
+    small = document.createElement("canvas");
+    small.width = SMALL_W; small.height = Math.round(SMALL_W * v.videoHeight / v.videoWidth);
+    smallCtx = small.getContext("2d", { willReadFrequently:true }); kSmall = v.videoWidth / SMALL_W; prevPix = prevPix2 = null;
+    crop = document.createElement("canvas"); cropCtx = crop.getContext("2d");
     els.gameEmpty.style.display = "none";
     [els.stopCam, els.calibrate, els.resetStats].forEach(b => b.disabled = false);
-    running = true; H = Hinv = null; tracker.reset();
-    ball = createBallTracker({ scale:v.videoHeight }); flashes = [];
+    running = true; H = Hinv = null; tracker.reset(); resetGame();
+    ball = createBallTracker({ scale:v.videoHeight });
     badge("Live", true);
     startCalibration();
     loop();
@@ -78,6 +99,16 @@ function stopSource(){
     badge("Camera off", false);
   }
 }
+function resetGame(){ ball.reset(); rally.reset(); rallyId = 0; flow = []; flashes = []; labels = []; clipT0 = 0; lastCT = 0; }
+// Time for speeds and rallies. A clip uses its own time, so a slow device that
+// skips frames still measures true speeds; a looping clip keeps counting up.
+// A live camera uses the wall clock.
+function gameTime(v, now){
+  if(!clipUrl) return now / 1000;
+  if(v.currentTime < lastCT) clipT0 += lastCT - v.currentTime + 1 / 30;
+  lastCT = v.currentTime;
+  return clipT0 + v.currentTime;
+}
 
 // ---- Calibration: tap the 4 court corners ----------------------------------
 function startCalibration(){
@@ -93,9 +124,9 @@ function onTap(e){
   const h = homography(taps, COURT_CORNERS);
   if(!h){ taps = []; setCue("warn", "Those 4 points do not form a court. Tap again, starting near-left."); return; }
   H = h; Hinv = homography(COURT_CORNERS, taps); taps = null;
-  tracker.reset(); ball.reset();
+  tracker.reset(); resetGame();
   if(clipUrl) els.gameVideo.play();
-  setCue("good", "Court set. Tracking players. Tap Calibrate court again if the camera moves.");
+  setCue("good", "Court set. Tracking players and the ball. Tap Calibrate court again if the camera moves.");
 }
 
 // ---- Main loop ---------------------------------------------------------------
@@ -107,23 +138,36 @@ function loop(){
     const s = c.width / (c.clientWidth || c.width);   // sizes below are in on-screen CSS px
     if(taps) drawTaps(ctx, s);
     else if(H){
-      const now = performance.now(), t = now / 1000;
+      const now = performance.now(), t = gameTime(v, now);
+      smallCtx.drawImage(v, 0, 0, small.width, small.height);
+      const pix = smallCtx.getImageData(0, 0, small.width, small.height).data;
+      const toSmall = b => ({ x:b.originX / kSmall, y:b.originY / kSmall, w:b.width / kSmall, h:b.height / kSmall });
+
       const res = detector.detectForVideo(v, now);
       const cat = d => d.categories[0];
-      const people = res.detections.filter(d => cat(d).categoryName === "person" && cat(d).score >= 0.4)
+      const people = res.detections.filter(d => cat(d).categoryName === "person" && cat(d).score >= PERSON_MIN)
         .map(d => person(d.boundingBox)).filter(p => onCourt(p.court));
-      const players = tracker.update(people.map(p => p.court), t);
-      const ballDets = ballDetector ? ballDetector.detectForVideo(v, now).detections
-        : res.detections.filter(d => cat(d).categoryName === "sports ball");
-      const b = ball.update(ballDets.map(d => { const bb = d.boundingBox;
-        return { x:bb.originX + bb.width / 2, y:bb.originY + bb.height / 2, score:cat(d).score }; }), t);
+      const sigs = people.map(p => colourSignature(pix, small.width, small.height, toSmall(p.box)));
+      const players = tracker.update(people.map(p => p.court), t, sigs);
+
+      // ball: model detections + the colour/motion finder (players' legs excluded)
+      const modelBalls = (ballDetector ? ballDetector.detectForVideo(v, now).detections
+        : res.detections.filter(d => cat(d).categoryName === "sports ball"))
+        .map(d => { const bb = d.boundingBox; return { x:bb.originX + bb.width / 2, y:bb.originY + bb.height / 2, score:cat(d).score }; });
+      const legs = people.map(p => { const b = toSmall(p.box); return { x:b.x, y:b.y + 0.45 * b.h, w:b.w, h:0.55 * b.h }; });
+      const colourBalls = findBallBlobs(pix, prevPix, small.width, small.height, { prev2:prevPix2, exclude:legs })
+        .map(bl => ({ x:bl.x * kSmall, y:bl.y * kSmall, score:bl.score * 0.8 }))
+        .filter(cb => !modelBalls.some(m => Math.hypot(m.x - cb.x, m.y - cb.y) < 0.03 * v.videoHeight));
+      prevPix2 = prevPix; prevPix = pix;
+      const b = ball.update(modelBalls.concat(colourBalls), t);
+
       const seen = players.filter(p => p.visible).map(p => ({ p, det:nearest(people, p.pos) })).filter(x => x.det);
-      if(b.touch){ creditTouch(seen, b.touch); flashes.push({ ...b.touch, until:t + 0.6 }); }
+      if(b.touch) onTouch(v, seen, b.touch, t);
       drawCourt(ctx, s);
       for(const p of players.filter(p => p.visible)) drawRing(ctx, p, s);
-      for(const { p, det } of seen) drawTag(ctx, p, det.head, s);
+      for(const { p, det } of seen) drawTag(ctx, p, det.head, t, s);
       drawBall(ctx, b.ball, t, s);
-      if(t - lastPanel > 0.25){ lastPanel = t; renderPanel(players); }
+      if(now - lastPanel > 250){ lastPanel = now; renderPanel(players); }   // panel refresh: wall clock
     }
   }
   rafId = requestAnimationFrame(loop);
@@ -133,21 +177,60 @@ function person(b){
   const x = b.originX + b.width / 2;
   return { court:project(H, x, b.originY + b.height), head:{ x, y:b.originY }, box:b };
 }
-// A touch goes to the player whose box is closest to the ball (within half a body height).
-function creditTouch(seen, at){
-  let best = null, bd = Infinity;
-  for(const { p, det:{ box:b } } of seen){
-    const dx = Math.max(b.originX - at.x, 0, at.x - (b.originX + b.width));
-    const dy = Math.max(b.originY - at.y, 0, at.y - (b.originY + b.height));
-    const d = Math.hypot(dx, dy);
-    if(d < bd && d < 0.5 * b.height){ bd = d; best = p; }
-  }
-  if(best) best.touches++;
-}
 function nearest(people, pos){
   let best = null, bd = 1.5;
   for(const q of people){ const d = Math.hypot(q.court[0] - pos[0], q.court[1] - pos[1]); if(d < bd){ bd = d; best = q; } }
   return best;
+}
+
+// ---- A ball touch: who, which shot, how good ---------------------------------
+// The touch goes to the player whose box is closest to the ball (within half a
+// body height). The shot comes from the rally order + pose (shots.js); its form
+// is graded against the model rep for that skill (form.js).
+function onTouch(v, seen, at, t){
+  flashes.push({ ...at, until:t + 0.6 });
+  let shooter = null, bd = Infinity;
+  for(const x of seen){
+    const b = x.det.box;
+    const dx = Math.max(b.originX - at.x, 0, at.x - (b.originX + b.width));
+    const dy = Math.max(b.originY - at.y, 0, at.y - (b.originY + b.height));
+    const d = Math.hypot(dx, dy);
+    if(d < bd && d < 0.5 * b.height){ bd = d; shooter = x; }
+  }
+  if(!shooter) return;
+  const { p, det } = shooter, team = teamOf(p);
+  const id = ball.state.rallyId;
+  if(id !== rallyId){ rallyId = id; rally.reset(); flow.push({ id, A:0, B:0, shots:[] }); if(flow.length > 30) flow.shift(); }
+  const lm = cropPose(v, det.box);
+  const shot = classifyTouch({ first: at.first, teamTouch: rally.teamTouch(team), x: p.pos[0], shape: armShape(lm),
+    vIn: at.vIn, vOut: at.vOut, prev: rally.last, team });
+  rally.add({ team, type:shot.type, t, slot:p.slot });
+  p.touches++;
+  p.shots = p.shots || {}; p.shots[shot.type] = (p.shots[shot.type] || 0) + 1;
+  const cur = flow[flow.length - 1]; if(cur){ cur[team]++; cur.shots.push(shot.type); }
+  let grade = null;
+  const model = FORM_MODEL[shot.type];
+  if(lm && model){
+    const { ref } = getReference(model);
+    grade = ref && compareToReference(lm, ref);
+    if(grade){ (p.form = p.form || []).push(grade.score); p.lastFix = grade.fixes[0] ? grade.fixes[0].text : null; }
+  }
+  labels = labels.filter(l => l.slot !== p.slot);
+  labels.push({ slot:p.slot, text: SHOT_LABEL[shot.type] + (grade ? ` · ${grade.score}%` : ""), until:t + 1.5 });
+}
+// Pose on a crop of one player: full-court players are too small for whole-frame pose.
+function cropPose(v, b){
+  if(!poseImg) return null;
+  const pad = 0.15, x = Math.max(0, b.originX - pad * b.width), y = Math.max(0, b.originY - pad * b.height);
+  const w = Math.min(v.videoWidth - x, b.width * (1 + 2 * pad)), h = Math.min(v.videoHeight - y, b.height * (1 + 2 * pad));
+  if(w < 4 || h < 4) return null;
+  crop.height = 256; crop.width = Math.max(1, Math.round(w * 256 / h));
+  cropCtx.drawImage(v, x, y, w, h, 0, 0, crop.width, crop.height);
+  try{
+    const lm = poseImg.detect(crop).landmarks?.[0];
+    if(lm){ lm.aspect = crop.width / crop.height; return lm; }
+  }catch(e){ console.warn("pose on crop failed", e); }
+  return null;
 }
 
 // ---- Drawing -----------------------------------------------------------------
@@ -207,8 +290,9 @@ function drawRing(ctx, p, s){
   ctx.globalAlpha = 0.55; ctx.lineWidth = 1.5 * s; ringPath(ctx, p.pos, RING_M * 0.6); ctx.stroke();
   ctx.restore();
 }
-function drawTag(ctx, p, head, s){
-  const col = COLORS[p.slot % COLORS.length], name = nameOf(p), sta = String(Math.round(p.stamina));
+function drawTag(ctx, p, head, t, s){
+  const col = COLORS[p.slot % COLORS.length], team = p.team ? `${p.team} · ` : "";
+  const name = team + nameOf(p), sta = String(Math.round(p.stamina));
   ctx.save();
   const f = 13 * s; ctx.font = `600 ${f}px Inter, system-ui, sans-serif`;
   const w = ctx.measureText(name).width + ctx.measureText(sta).width + 30 * s, h = f + 16 * s;
@@ -218,32 +302,67 @@ function drawTag(ctx, p, head, s){
   ctx.fillStyle = "#fff"; ctx.textBaseline = "middle"; ctx.fillText(name, x + 8 * s, y + h / 2 - 1 * s);
   ctx.fillStyle = col; ctx.textAlign = "right"; ctx.fillText(sta, x + w - 8 * s, y + h / 2 - 1 * s);
   ctx.beginPath(); ctx.moveTo(head.x - 6 * s, y + h); ctx.lineTo(head.x + 6 * s, y + h); ctx.lineTo(head.x, y + h + 8 * s); ctx.fill();
+  const label = labels.find(l => l.slot === p.slot && l.until > t);   // the shot just played
+  if(label){
+    ctx.textAlign = "center"; ctx.font = `700 ${12 * s}px Inter, system-ui, sans-serif`;
+    const lw = ctx.measureText(label.text).width + 14 * s;
+    ctx.fillStyle = "#ff5c00"; ctx.fillRect(head.x - lw / 2, y - 22 * s, lw, 18 * s);
+    ctx.fillStyle = "#0a0a0a"; ctx.fillText(label.text.toUpperCase(), head.x, y - 13 * s);
+  }
   ctx.restore();
 }
+const kmh = v => (v * 3.6).toFixed(1);
 function renderPanel(players){
   const sorted = [...players].sort((a, b) => a.slot - b.slot);
   els.gamePlayers.innerHTML = sorted.length ? sorted.map(p => {
     const col = COLORS[p.slot % COLORS.length];
+    const shots = SHOTS.filter(k => p.shots && p.shots[k]).map(k => `${SHOT_LABEL[k]} ${p.shots[k]}`).join(" · ");
+    const form = p.form && p.form.length ? Math.round(p.form.reduce((a, b) => a + b, 0) / p.form.length) : null;
     return `<div class="game-player${p.visible ? "" : " lost"}" style="--pc:${col}">
-      <div class="gp-top"><b>${escapeHtml(nameOf(p))}</b><span class="micro">Stamina</span><strong>${Math.round(p.stamina)}</strong></div>
+      <div class="gp-top"><b>${escapeHtml(nameOf(p))}</b>${p.team ? `<span class="gp-team" style="--tc:${TEAM_COLOUR[p.team]}">Team ${p.team}</span>` : ""}
+        <span class="micro">Stamina</span><strong>${Math.round(p.stamina)}</strong></div>
       <div class="gp-bar"><i style="width:${p.stamina}%"></i></div>
-      <div class="gp-foot micro"><span>Move ${p.dist.toFixed(1)} m</span><span>Touches ${p.touches}</span></div></div>`;
+      <div class="gp-foot micro"><span>Move ${p.dist.toFixed(1)} m</span><span>${kmh(p.speed)} km/h · max ${kmh(p.maxSpeed)}</span><span>Touches ${p.touches}</span></div>
+      ${shots ? `<div class="gp-shots micro">${shots}</div>` : ""}
+      ${form != null ? `<div class="gp-form"><b>Form ${form}%</b>${p.lastFix ? ` · ${escapeHtml(p.lastFix)}` : ""}</div>` : ""}</div>`;
   }).join("") : `<div class="empty-state">No players on the court yet.</div>`;
   const bs = ball.state;
   const n = bs.rallies + (bs.active ? 1 : 0);
   els.gameRally.innerHTML = `<b>${n}</b> ${n === 1 ? "rally" : "rallies"} · <b>${bs.touches}</b> ${bs.touches === 1 ? "touch" : "touches"} this rally
-    <span class="micro">Ball: ${ballDetector ? "trained model" : "generic detector"}</span>`;
+    <span class="micro">Ball: ${ballDetector ? "trained model" : "colour + motion finder and generic detector"}${poseImg ? " · shots graded with pose" : ""}</span>`;
   drawMap(players);
+  drawFlow();
 }
 const escapeHtml = s => s.replace(/[&<>"']/g, ch => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[ch]));
-function drawMap(players){                        // top-down court; near sideline at the bottom
-  const c = els.gameMap, dpr = window.devicePixelRatio || 1, cw = c.clientWidth;
-  if(!cw) return;
-  const ch = Math.round(cw * (COURT_H + 2) / (COURT_W + 2));
+function fitCanvas(c, aspect){
+  const dpr = window.devicePixelRatio || 1, cw = c.clientWidth;
+  if(!cw) return null;
+  const ch = Math.round(cw * aspect);
   if(c.width !== Math.round(cw * dpr)){ c.width = Math.round(cw * dpr); c.height = Math.round(ch * dpr); c.style.height = ch + "px"; }
+  return dpr;
+}
+// Top-down court; near sideline at the bottom. Under the dots: each team's coverage heatmap.
+function drawMap(players){
+  const c = els.gameMap, dpr = fitCanvas(c, (COURT_H + 2) / (COURT_W + 2));
+  if(!dpr) return;
   const ctx = c.getContext("2d"), k = c.width / (COURT_W + 2);
   const m = (x, y) => [(x + 1) * k, (COURT_H + 1 - y) * k];
   ctx.clearRect(0, 0, c.width, c.height);
+  for(const team of ["A", "B"]){
+    const heat = new Float32Array(HEAT_W * HEAT_H);
+    players.filter(p => p.team === team).forEach(p => p.heat.forEach((v, i) => { heat[i] += v; }));
+    const max = Math.max(...heat);
+    if(!max) continue;
+    ctx.fillStyle = TEAM_COLOUR[team];
+    const cw = COURT_W / HEAT_W * k, chh = COURT_H / HEAT_H * k;
+    for(let gy = 0; gy < HEAT_H; gy++) for(let gx = 0; gx < HEAT_W; gx++){
+      const v = heat[gy * HEAT_W + gx]; if(!v) continue;
+      ctx.globalAlpha = 0.08 + 0.5 * v / max;
+      const [x, y] = m(gx * COURT_W / HEAT_W, (gy + 1) * COURT_H / HEAT_H);
+      ctx.fillRect(x, y, cw + 0.5, chh + 0.5);
+    }
+  }
+  ctx.globalAlpha = 1;
   ctx.strokeStyle = "rgba(255,255,255,.5)"; ctx.lineWidth = dpr;
   ctx.strokeRect(...m(0, COURT_H), COURT_W * k, COURT_H * k);
   ctx.setLineDash([4 * dpr, 4 * dpr]); ctx.beginPath(); ctx.moveTo(...m(COURT_W / 2, 0)); ctx.lineTo(...m(COURT_W / 2, COURT_H)); ctx.stroke(); ctx.setLineDash([]);
@@ -255,14 +374,30 @@ function drawMap(players){                        // top-down court; near sideli
   }
   ctx.globalAlpha = 1;
 }
+// Match flow: one column per rally, team A touches up, team B down.
+function drawFlow(){
+  const c = els.gameFlow, dpr = fitCanvas(c, 0.28);
+  if(!dpr) return;
+  const ctx = c.getContext("2d"), W = c.width, Hh = c.height, mid = Hh / 2;
+  ctx.clearRect(0, 0, W, Hh);
+  ctx.strokeStyle = "rgba(255,255,255,.25)"; ctx.lineWidth = dpr;
+  ctx.beginPath(); ctx.moveTo(0, mid); ctx.lineTo(W, mid); ctx.stroke();
+  if(!flow.length){ ctx.fillStyle = "rgba(255,255,255,.45)"; ctx.font = `${11 * dpr}px Inter, sans-serif`; ctx.textAlign = "center"; ctx.fillText("Rallies appear here", W / 2, mid - 6 * dpr); return; }
+  const n = 16, bw = W / n, max = Math.max(3, ...flow.map(r => Math.max(r.A, r.B)));
+  flow.slice(-n).forEach((r, i) => {
+    const x = i * bw + bw * 0.2, w = bw * 0.6;
+    ctx.fillStyle = TEAM_COLOUR.A; ctx.fillRect(x, mid - (mid - 4 * dpr) * r.A / max, w, (mid - 4 * dpr) * r.A / max);
+    ctx.fillStyle = TEAM_COLOUR.B; ctx.fillRect(x, mid, w, (mid - 4 * dpr) * r.B / max);
+  });
+}
 
 // ---- Mount / unmount ---------------------------------------------------------
 function gameHTML(){
   return `
   <div class="page-hero">
     <div><p class="eyebrow"><span class="dot"></span> Computer vision · Beach game</p><h2>Game Tracker</h2>
-    <p>Point a <b>fixed camera</b> at the court, or load a clip. Tap the 4 court corners once. Every player then gets a ring, a name tag, distance moved and a stamina estimate. The ball is tracked for rallies and touches. All on-device; nothing leaves your browser.</p></div>
-    <span class="route-chip">Live game overlay</span>
+    <p>Point a <b>fixed camera</b> at the court, or load a clip. Tap the 4 court corners once. Every player gets a ring, a name tag, a team, distance, speed and a coverage heatmap. Each ball touch is named — serve, pass, dig, set, attack, block — and graded against the form model. All on-device; nothing leaves your browser.</p></div>
+    <span class="route-chip">Live game analytics</span>
   </div>
   <div class="game-layout">
     <div class="panel">
@@ -285,26 +420,32 @@ function gameHTML(){
         <input type="text" id="gameNames" placeholder="Ana, Bo, Cy, Dee" autocomplete="off"></label>
     </div>
     <div class="panel">
-      <p class="micro">Court map</p>
+      <p class="micro">Court map · coverage heatmap <span class="team-key"><i style="--tc:${TEAM_COLOUR.A}"></i>A <i style="--tc:${TEAM_COLOUR.B}"></i>B</span></p>
       <canvas class="game-map" id="gameMap"></canvas>
       <div class="game-rally" id="gameRally"></div>
+      <p class="micro">Match flow · touches per rally (A up, B down)</p>
+      <canvas class="game-flow" id="gameFlow"></canvas>
       <div class="game-players" id="gamePlayers"><div class="empty-state">No players on the court yet.</div></div>
-      <p class="coach-note">Stamina starts at 100. It drops with distance and sprint speed, and recovers slowly while a player stands. It is an estimate from movement only, not a medical measure.</p>
+      <p class="coach-note">Teams: the two players who start on the left half of the court map are team A. Shot names come from the rally order (serve, then 1-2-3 per team) and, when the player is clear enough, their arm position. Stamina is an estimate from movement only, not a medical measure.</p>
     </div>
   </div>`;
 }
 export function mountGame(container){
   container.innerHTML = gameHTML();
   container.classList.add("page");
-  ["gameStage","gameVideo","gameCanvas","gameBadge","gameBadgeText","gameEmpty","gameCue","startCam","gameFile","calibrate","resetStats","stopCam","gameNames","gameMap","gameRally","gamePlayers"].forEach(id => els[id] = ID(id));
-  running = false; H = Hinv = null; taps = null; names = []; tracker.reset();
+  ["gameStage","gameVideo","gameCanvas","gameBadge","gameBadgeText","gameEmpty","gameCue","startCam","gameFile","calibrate","resetStats","stopCam","gameNames","gameMap","gameRally","gameFlow","gamePlayers"].forEach(id => els[id] = ID(id));
+  running = false; H = Hinv = null; taps = null; names = []; tracker.reset(); resetGame();
   els.startCam.addEventListener("click", () => startSource(null));
   els.gameFile.addEventListener("change", () => { const f = els.gameFile.files[0]; els.gameFile.value = ""; if(f) startSource(f); });
   els.calibrate.addEventListener("click", startCalibration);
-  els.resetStats.addEventListener("click", () => { tracker.resetStats(); ball.reset(); renderPanel(tracker.players); });
+  els.resetStats.addEventListener("click", () => {
+    tracker.resetStats(); resetGame();
+    tracker.players.forEach(p => { p.shots = {}; p.form = []; p.lastFix = null; });
+    renderPanel(tracker.players);
+  });
   els.stopCam.addEventListener("click", stopSource);
   els.gameCanvas.addEventListener("click", onTap);
   els.gameNames.addEventListener("input", () => { names = els.gameNames.value.split(",").map(n => n.trim()); renderPanel(tracker.players); });
-  drawMap([]);
+  drawMap([]); drawFlow();
 }
 export function unmountGame(){ stopSource(); }

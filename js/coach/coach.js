@@ -352,6 +352,16 @@ export async function createLandmarker(){
     runningMode:"VIDEO", numPoses:1
   });
 }
+// IMAGE-mode pose for one cropped player (game tracker: pose at each ball touch).
+// Full-court players are too small for pose on the whole frame; a crop fixes that.
+export async function createImageLandmarker(){
+  if(!PoseLandmarker) ({ FilesetResolver, PoseLandmarker, DrawingUtils } = await import(MP_URL));
+  const vision = await FilesetResolver.forVisionTasks(MP_URL + "/wasm");
+  return PoseLandmarker.createFromOptions(vision, {
+    baseOptions:{ modelAssetPath:"https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task", delegate:"GPU" },
+    runningMode:"IMAGE", numPoses:1
+  });
+}
 // VIDEO-mode object detectors for the game tracker.
 async function createObjectDetector(modelAssetPath, options){
   const { FilesetResolver: FR, ObjectDetector } = await import(MP_URL);

@@ -566,3 +566,13 @@ body.coach-fs .topbar{display:none}
 .game-rally .micro{flex-basis:100%}
 .cine-card.match ul li{display:flex;gap:10px;align-items:baseline}
 .cine-card.match ul li .c-n{font-family:var(--mono);font-size:10px;flex:none;color:var(--accent)}
+
+/* ===== Game Tracker — teams, shots, match flow ===== */
+.game-flow{display:block;width:100%;margin:6px 0 14px;border:1px solid var(--line);border-radius:12px;background:#0a0b0f}
+.gp-team{font:600 .6rem var(--mono);letter-spacing:.06em;text-transform:uppercase;color:var(--tc);border:1px solid var(--tc);border-radius:999px;padding:2px 7px}
+.gp-foot{flex-wrap:wrap;gap:4px 10px}
+.gp-shots{margin-top:6px;color:var(--ink)}
+.gp-form{margin-top:6px;font-size:.82rem;line-height:1.4;color:#d5d5d0}
+.gp-form b{color:var(--accent);font-weight:600}
+.team-key{margin-left:8px;display:inline-flex;align-items:center;gap:4px}
+.team-key i{display:inline-block;width:9px;height:9px;border-radius:2px;background:var(--tc);margin-left:4px}
