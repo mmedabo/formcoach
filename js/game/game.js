@@ -22,7 +22,7 @@ import { createPersonDetector, createBallDetector, createImageLandmarker, getRef
 import { compareToReference } from "../coach/form.js";
 import { PALETTE as COLORS } from "../court/mapping.js";
 import { homography, project, projectSafe, createTracker, createJumpDetector, createBallTracker, onCourt, COURT_W, COURT_H, COURT_CORNERS, HEAT_W, HEAT_H } from "./track.js";
-import { findBallBlobs, colourSignature, backgroundChange } from "./colour.js";
+import { findBallBlobs, colourSignature, cameraMotion } from "./colour.js";
 import { classifyTouch, armShape, createRallyLog, touchFault, SHOTS, SHOT_LABEL, FORM_MODEL, FAULT_LABEL } from "./shots.js";
 
 const CORNER_NAMES = ["near-left", "near-right", "far-right", "far-left"];
@@ -32,10 +32,11 @@ const TEAM_COLOUR = { A:"#ff5c00", B:"#5c8cff" };
 // Small, distant players often score only 0.25–0.4. The court-boundary filter
 // removes people off the court, so a low cut-off is safe on court.
 const PERSON_MIN = 0.25;
-// Camera motion (share of background pixels that changed since the last frame).
+// Camera motion (colour.js cameraMotion: a global shift of the background).
 // The court mapping is only valid for a still camera, so while it moves the
-// court stats, ball touches and shots pause. A near-total change is a scene cut.
-const CAM_MOVING = 0.25, CAM_STILL = 0.12, SCENE_CUT = 0.65;
+// ball touches and shots pause and a calibration is cleared. MOVING_RUN frames
+// in a row before we call it moving; STILL_RUN frames to call it still again.
+const MOVING_RUN = 3, STILL_RUN = 15;
 
 let detector = null, ballDetector, poseImg, ball = createBallTracker(), flashes = [], labels = [];
 let stream = null, clipUrl = null, rafId = null, running = false;
@@ -84,7 +85,7 @@ async function startSource(file){
     [els.stopCam, els.calibrate, els.resetStats].forEach(b => b.disabled = false);
     running = true; H = Hinv = null; tracker.reset(); resetGame();
     ball = createBallTracker({ scale:v.videoHeight });
-    badge("Live", true);
+    liveBadge();
     setCue("info", "Tracking players and the ball. Tap Calibrate court any time to add court stats: teams, distance, speed and the heatmap.");
     loop();
   }catch(err){
@@ -126,7 +127,7 @@ function gameTime(v, now){
 
 // ---- Calibration: tap the 4 court corners ----------------------------------
 function startCalibration(){
-  taps = [];
+  taps = []; prevPix = prevPix2 = null;            // no frame comparison across the tapping pause
   if(clipUrl) els.gameVideo.pause();             // tap on a still frame; the clip plays on after the 4th tap
   setCue("info", `Tap corner 1 of 4: ${CORNER_NAMES[0]} (the near sideline is the one closest to the camera). Pick a moment when the court is in view.`);
 }
@@ -138,8 +139,8 @@ function onTap(e){
   const h = homography(taps, COURT_CORNERS);
   if(!h){ taps = []; setCue("warn", "Those 4 points do not form a court. Tap again, starting near-left."); return; }
   H = h; Hinv = homography(COURT_CORNERS, taps); taps = null;
-  camMoving = false; movingRun = stillRun = 0; rings.clear();
-  tracker.reset();                                 // screen-mode positions do not carry over to court metres
+  camMoving = false; movingRun = stillRun = 0; rings.clear(); prevPix = prevPix2 = null;
+  tracker.reset(); liveBadge();                                 // screen-mode positions do not carry over to court metres
   if(clipUrl) els.gameVideo.play();
   setCue("good", "Court set. Court stats are on. If the camera moves, they pause until you calibrate again.");
 }
@@ -168,7 +169,7 @@ function loop(){
             .sort((a, b) => cat(b).score * b.boundingBox.height - cat(a).score * a.boundingBox.height)
             .slice(0, 4).map(d => person(d.boundingBox, v));
       const sigs = people.map(p => colourSignature(pix, small.width, small.height, toSmall(p.box)));
-      updateCamera(backgroundChange(pix, prevPix, small.width, small.height, people.map(p => toSmall(p.box))));
+      updateCamera(cameraMotion(pix, prevPix, small.width, small.height, people.map(p => toSmall(p.box))).state);
       const players = tracker.update(people.map(p => p.court), t, sigs, { frozen: camMoving || !H });
 
       // ball: model detections + the colour/motion finder (players' legs excluded)
@@ -199,11 +200,13 @@ function loop(){
   }
   rafId = requestAnimationFrame(loop);
 }
-function updateCamera(change){
-  if(change > SCENE_CUT){ ball.cut(); rally.reset(); }       // an edit cut: the rally is over
-  movingRun = change > CAM_MOVING ? movingRun + 1 : 0;
-  stillRun = change < CAM_STILL ? stillRun + 1 : 0;
-  if(!camMoving && movingRun >= 2){
+const liveBadge = () => badge(H ? "Live · court mode" : "Live · screen mode", true);
+function updateCamera(state){
+  if(state === "same") return;                     // a repeated frame: no information
+  if(state === "cut"){ ball.cut(); rally.reset(); }          // an edit cut: the rally is over
+  movingRun = state === "moving" ? movingRun + 1 : 0;
+  stillRun = state === "still" ? stillRun + 1 : 0;
+  if(!camMoving && movingRun >= MOVING_RUN){
     camMoving = true; ball.cut();
     badge("Camera moving", false);
     if(H){                                         // the taps no longer match the court
@@ -213,8 +216,8 @@ function updateCamera(change){
       setCue("info", "The camera is moving. Ball touches and shots pause until it is still. For court stats, film from a tripod at the sideline.");
     }
     warnedMoving = true;
-  } else if(camMoving && stillRun >= 15){
-    camMoving = false; badge("Live", true);
+  } else if(camMoving && stillRun >= STILL_RUN){
+    camMoving = false; liveBadge();
   }
 }
 // Feet = bottom-centre of the box; head = top-centre. Court mode maps the feet

@@ -1,7 +1,7 @@
 // Game analytics tests: colour ball finder, shirt colours, teams, speed,
 // coverage, shot classification. Run: node tests/game.test.mjs
 import assert from "node:assert/strict";
-import { findBallBlobs, colourSignature, similarity, backgroundChange } from "../js/game/colour.js";
+import { findBallBlobs, colourSignature, similarity, cameraMotion } from "../js/game/colour.js";
 import { createTracker, createBallTracker, HEAT_W, homography, projectSafe, COURT_CORNERS } from "../js/game/track.js";
 import { classifyTouch, armShape, createRallyLog } from "../js/game/shots.js";
 
@@ -138,16 +138,19 @@ console.log("game analytics: all tests passed");
 }
 console.log("game analytics: blue-sky check passed");
 
-// 9. Camera motion: a player moving on a still background is a still camera;
-//    a panned frame is a moving camera; a different scene is a cut.
+// 9. Camera motion: still with local motion (leaves, a player, exposure) vs a pan vs a cut.
 {
-  const textured = shift => { const a = new Uint8ClampedArray(W * H * 4);
-    for(let y = 0; y < H; y++) for(let x = 0; x < W; x++){ const v = 40 + (Math.imul((x + shift) * 73856093 ^ y * 19349663, 2654435761) >>> 24) % 180; a.set([v, v, v, 255], (y * W + x) * 4); } return a; };   // random-like texture
-  const bg0 = textured(0), bg1 = textured(0);
-  rect(bg1, 60, 30, 20, 50, [250, 20, 20]);                      // a player appears
-  assert.ok(backgroundChange(bg1, bg0, W, H, [{ x:58, y:28, w:24, h:54 }]) < 0.05, "still camera");
-  assert.ok(backgroundChange(textured(3), bg0, W, H) > 0.25, "panning camera");
-  assert.ok(backgroundChange(frame([10, 10, 10]), frame([240, 240, 240]), W, H) > 0.65, "scene cut");
+  const textured = (shift, gain = 0) => { const a = new Uint8ClampedArray(W * H * 4);
+    for(let y = 0; y < H; y++) for(let x = 0; x < W; x++){ const v = 40 + gain + (Math.imul((x + shift) * 73856093 ^ y * 19349663, 2654435761) >>> 24) % 180; a.set([v, v, v, 255], (y * W + x) * 4); } return a; };   // random-like texture
+  const bg0 = textured(0);
+  const local = textured(0);                                     // a player and swaying "leaves" change, the rest is still
+  rect(local, 60, 30, 20, 50, [250, 20, 20]);
+  for(let y = 5; y < 25; y++) for(let x = 100; x < 140; x++){ const v = (x * y * 7) % 256; local.set([v, v, v, 255], (y * W + x) * 4); }
+  assert.equal(cameraMotion(local, bg0, W, H, [{ x:58, y:28, w:24, h:54 }]).state, "still", "local motion only");
+  assert.notEqual(cameraMotion(textured(0, 30), bg0, W, H).state, "moving", "auto exposure is not motion");
+  const pan = cameraMotion(textured(4), bg0, W, H);
+  assert.equal(pan.state, "moving", "panning camera"); assert.equal(Math.abs(pan.dx), 4);
+  assert.equal(cameraMotion(frame([10, 10, 10]).map((v, i) => i % 4 === 3 ? 255 : (i * 7919) % 256), bg0, W, H).state, "cut", "scene cut");
 }
 // 10. Frozen mode (camera moving): names kept, no distance, speed or coverage counted.
 {
@@ -197,3 +200,9 @@ console.log("game analytics: camera-motion checks passed");
   assert.equal(jumps, 0);
 }
 console.log("game analytics: volleyball rules + jump checks passed");
+// 14. A repeated frame is "same", not "still" (it must not break a run of "moving").
+{
+  const f = frame(); for(let i = 0; i < f.length; i += 4){ const v = (i * 13) % 251; f[i] = f[i+1] = f[i+2] = v; }
+  assert.equal(cameraMotion(f, f.slice(), W, H).state, "same");
+}
+console.log("game analytics: repeated-frame check passed");
