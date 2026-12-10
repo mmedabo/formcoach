@@ -576,3 +576,4 @@ body.coach-fs .topbar{display:none}
 .gp-form b{color:var(--accent);font-weight:600}
 .team-key{margin-left:8px;display:inline-flex;align-items:center;gap:4px}
 .team-key i{display:inline-block;width:9px;height:9px;border-radius:2px;background:var(--tc);margin-left:4px}
+.gp-fault{flex-basis:100%;font:600 .72rem var(--mono);letter-spacing:.04em;text-transform:uppercase;color:var(--warn)}

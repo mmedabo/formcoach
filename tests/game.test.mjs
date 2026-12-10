@@ -1,8 +1,8 @@
 // Game analytics tests: colour ball finder, shirt colours, teams, speed,
 // coverage, shot classification. Run: node tests/game.test.mjs
 import assert from "node:assert/strict";
-import { findBallBlobs, colourSignature, similarity } from "../js/game/colour.js";
-import { createTracker, createBallTracker, HEAT_W } from "../js/game/track.js";
+import { findBallBlobs, colourSignature, similarity, backgroundChange } from "../js/game/colour.js";
+import { createTracker, createBallTracker, HEAT_W, homography, projectSafe, COURT_CORNERS } from "../js/game/track.js";
 import { classifyTouch, armShape, createRallyLog } from "../js/game/shots.js";
 
 // ---- synthetic frames -----------------------------------------------------
@@ -137,3 +137,63 @@ console.log("game analytics: all tests passed");
   assert.ok(Math.abs(hits[0].x - 72) < 2.5 && Math.abs(hits[0].y - 44) < 2.5, JSON.stringify(hits[0]));
 }
 console.log("game analytics: blue-sky check passed");
+
+// 9. Camera motion: a player moving on a still background is a still camera;
+//    a panned frame is a moving camera; a different scene is a cut.
+{
+  const textured = shift => { const a = new Uint8ClampedArray(W * H * 4);
+    for(let y = 0; y < H; y++) for(let x = 0; x < W; x++){ const v = 40 + (Math.imul((x + shift) * 73856093 ^ y * 19349663, 2654435761) >>> 24) % 180; a.set([v, v, v, 255], (y * W + x) * 4); } return a; };   // random-like texture
+  const bg0 = textured(0), bg1 = textured(0);
+  rect(bg1, 60, 30, 20, 50, [250, 20, 20]);                      // a player appears
+  assert.ok(backgroundChange(bg1, bg0, W, H, [{ x:58, y:28, w:24, h:54 }]) < 0.05, "still camera");
+  assert.ok(backgroundChange(textured(3), bg0, W, H) > 0.25, "panning camera");
+  assert.ok(backgroundChange(frame([10, 10, 10]), frame([240, 240, 240]), W, H) > 0.65, "scene cut");
+}
+// 10. Frozen mode (camera moving): names kept, no distance, speed or coverage counted.
+{
+  const tr = createTracker();
+  for(let f = 0; f < 30; f++) tr.update([[3, 2]], f / 30);
+  const p = tr.players[0], heat = p.heat.reduce((a, b) => a + b, 0);
+  for(let f = 0; f < 30; f++) tr.update([[3 + 0.3 * f, 2]], 1 + f / 30, [], { frozen:true });   // panning: fake 9 m/s
+  assert.equal(tr.players.length, 1); assert.equal(p.dist, 0); assert.equal(p.maxSpeed, 0);
+  assert.equal(p.heat.reduce((a, b) => a + b, 0), heat);
+}
+// 11. A court point behind the camera is not drawn (projectSafe → null).
+{
+  const taps = [[100, 700], [900, 700], [560, 420], [440, 420]];          // a low camera: far line near the horizon
+  const Hinv = homography(COURT_CORNERS, taps);
+  assert.ok(projectSafe(Hinv, 8, 4));
+  assert.ok(projectSafe(Hinv, 8, 40), "far beyond the court still approaches the horizon");
+  assert.equal(projectSafe(Hinv, 8, -5), null, "behind the camera: would flip across the image");
+}
+console.log("game analytics: camera-motion checks passed");
+
+// 12. Beach touch rules: 4th touch, double contact, a blocker may play again.
+{
+  const { touchFault, createRallyLog: mk } = await import("../js/game/shots.js");
+  const log = mk();
+  log.add({ team:"A", slot:0, type:"pass" }); log.add({ team:"A", slot:1, type:"set" }); log.add({ team:"A", slot:0, type:"attack" });
+  assert.equal(touchFault(log, "A", 1), "four");
+  const log2 = mk(); log2.add({ team:"B", slot:2, type:"pass" });
+  assert.equal(touchFault(log2, "B", 2), "double");
+  assert.equal(touchFault(log2, "B", 3), null);
+  const log3 = mk(); log3.add({ team:"A", slot:0, type:"attack" }); log3.add({ team:"B", slot:2, type:"block" });
+  assert.equal(touchFault(log3, "B", 2), null, "the blocker may play the next ball");
+  assert.equal(touchFault(log3, "?", 2), null, "no teams without calibration");
+}
+// 13. Jump detector: 0.6 s in the air ≈ 44 cm; walking toward the camera is not a jump.
+{
+  const { createJumpDetector } = await import("../js/game/track.js");
+  const jd = createJumpDetector(), boxH = 200, out = [];
+  for(let f = 0; f < 90; f++){
+    const t = f / 30, inAir = t >= 1 && t < 1.6;
+    const lift = inAir ? 120 * Math.sin(Math.PI * (t - 1) / 0.6) : 0;
+    const r = jd.update(500 - lift, boxH, t); if(r) out.push(r);
+  }
+  assert.equal(out.length, 1);
+  assert.ok(out[0].heightCm > 30 && out[0].heightCm <= 45, JSON.stringify(out[0]));
+  const walk = createJumpDetector(); let jumps = 0;
+  for(let f = 0; f < 90; f++) if(walk.update(500 + 2 * f, 200 + f, f / 30)) jumps++;   // walking toward the camera: feet go down the image
+  assert.equal(jumps, 0);
+}
+console.log("game analytics: volleyball rules + jump checks passed");
