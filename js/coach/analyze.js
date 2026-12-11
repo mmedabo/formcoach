@@ -5,11 +5,13 @@
 //  more deterministic than real-time playback), repairs left/right label flips
 //  over the whole clip, smooths it (form.js), and replays the live rep / skill
 //  state machine. Each rep is also scored against the model rep (form match).
-//    analyzeVideoFile(file, exerciseId, onProgress) -> summary object
+//    analyzeVideoFile(file, exerciseId, onProgress, { heightCm }) -> summary object
+//  Workout reps also get rep numbers (reps.js): range, speed, angles, score.
 // ============================================================================
 
 import { EXERCISES, metrics, createLandmarker, getReference } from "./coach.js";
 import { createSmoother, fixSideFlips, compareToReference, featuresOf, spikeTimeline } from "./form.js";
+import { repNumbers } from "./reps.js";
 
 const SAMPLE_FPS = 15;              // frames we grade per second of video
 const seekTo = (v, t) => new Promise(res => {
@@ -25,18 +27,22 @@ function gradeRepFrame(ex, lm, S, t){
   const idx = ex.phases.findIndex(p => p.test(a));
   if(idx >= 0) S.phasesSeen.add(idx);
   const mark = () => { S.extreme = a; S.extremeLm = lm; S.extremeT = t; };   // remember the key (extreme) frame
+  // rep start = the last frame at rest before the effort (top of a squat, bottom of a bridge)
+  if(S.stage !== "effort" && (ex.startHigh ? a > ex.up : a < ex.down)) S.restT = t;
   if(ex.startHigh){
     if(a < ex.down){ if(S.stage !== "effort"){ S.stage = "effort"; mark(); } else if(a < S.extreme) mark(); }
-    else if(a > ex.up && S.stage === "effort"){ S.stage = "rest"; return finishRep(ex, S); }
+    else if(a > ex.up && S.stage === "effort"){ S.stage = "rest"; return finishRep(ex, S, t); }
   } else {
     if(a > ex.up){ if(S.stage !== "effort"){ S.stage = "effort"; mark(); } else if(a > S.extreme) mark(); }
-    else if(a < ex.down && S.stage === "effort"){ S.stage = "rest"; return finishRep(ex, S); }
+    else if(a < ex.down && S.stage === "effort"){ S.stage = "rest"; return finishRep(ex, S, t); }
   }
   return null;
 }
-function finishRep(ex, S){
+function finishRep(ex, S, t){
   const v = ex.formCheck(S.extremeLm, S.extreme);
-  return { good:v.type==="good", msg:v.msg, type:v.type, focus:v.focus||null, target:v.target??null, lm:S.extremeLm, t:S.extremeT };
+  const seg = { start: S.restT ?? S.extremeT, bottom: S.extremeT, end: t };
+  S.restT = t;
+  return { good:v.type==="good", msg:v.msg, type:v.type, focus:v.focus||null, target:v.target??null, lm:S.extremeLm, t:S.extremeT, seg };
 }
 
 // One grading step for skill-type exercises — mirrors coach.js processSkill.
@@ -53,7 +59,8 @@ function tally(list){
   return [...map.entries()].sort((a, b) => b[1] - a[1]).map(([msg, count]) => ({ msg, count }));
 }
 
-export async function analyzeVideoFile(file, exerciseId, onProgress){
+// options.heightCm: the athlete's height, for rep numbers in cm and m/s.
+export async function analyzeVideoFile(file, exerciseId, onProgress, { heightCm = null } = {}){
   const ex = EXERCISES[exerciseId];
   if(!ex) throw new Error("Unknown exercise: " + exerciseId);
   const isSkill = ex.type === "skill";
@@ -74,7 +81,7 @@ export async function analyzeVideoFile(file, exerciseId, onProgress){
       ? { critPass: ex.criteria.map(() => 0) }
       : { stage:"rest", extreme:null, phasesSeen:new Set() };
 
-    const verdicts = [], track = [], faults = [];
+    const verdicts = [], track = [], faults = [], segs = [];
     let framesWithPose = 0, framesTotal = 0, ts = 0;
     const step = 1 / SAMPLE_FPS, aspect = (video.videoWidth / video.videoHeight) || 1;
 
@@ -103,6 +110,7 @@ export async function analyzeVideoFile(file, exerciseId, onProgress){
       const v = isSkill ? gradeSkillFrame(ex, lm, S, t) : gradeRepFrame(ex, lm, S, t);
       if(v){
         const rep = verdicts.length + 1;
+        if(v.seg) segs.push(v.seg);
         const cmp = ref && v.lm ? compareToReference(v.lm, ref) : null;
         verdicts.push({ rep, good: v.type === "good", msg: v.msg, type: v.type, t: v.t,
           match: cmp ? cmp.score : null, fixes: cmp ? cmp.fixes.map(f => f.text) : [],
@@ -113,6 +121,21 @@ export async function analyzeVideoFile(file, exerciseId, onProgress){
     }
     if(onProgress) onProgress(1);
 
+    // Workout reps: drop "reps" that were not real (too little travel, or the
+    // pose jumped to another person), then measure the real ones.
+    let numbers = null, dropped = 0;
+    if(!isSkill && segs.length === verdicts.length){
+      const first = repNumbers(track, segs, exerciseId, heightCm);
+      const keep = first ? first.reps.map(x => x.real) : verdicts.map(() => true);
+      dropped = keep.filter(k => !k).length;
+      if(dropped){
+        const kept = verdicts.filter((v, i) => keep[i]), renum = new Map(kept.map((v, i) => [v.rep, i + 1]));
+        faults.splice(0, faults.length, ...faults.filter(f => renum.has(f.rep)).map(f => ({ ...f, rep: renum.get(f.rep) })));
+        verdicts.splice(0, verdicts.length, ...kept.map(v => ({ ...v, rep: renum.get(v.rep) })));
+        segs.splice(0, segs.length, ...segs.filter((s, i) => keep[i]));
+      }
+      numbers = segs.length ? repNumbers(track, segs, exerciseId, heightCm) : null;
+    }
     const reps = verdicts.length;
     const good = verdicts.filter(v => v.good).length;
     const corrections = tally(verdicts.filter(v => !v.good).map(v => v.msg));
@@ -125,6 +148,7 @@ export async function analyzeVideoFile(file, exerciseId, onProgress){
     const best = matched.length ? matched.reduce((a, b) => b.match > a.match ? b : a) : null;
     const jumps = exerciseId === "spike" ? spikeTimeline(track).map(({ contactLm, ...j }) => j) : [];
 
+
     const checkpoints = isSkill
       ? ex.criteria.map((c, i) => ({ name: c.name, met: framesWithPose > 0 && S.critPass[i] / framesWithPose > 0.25 }))
       : ex.phases.map((p, i) => ({ name: p.name, met: S.phasesSeen.has(i) }));
@@ -133,7 +157,7 @@ export async function analyzeVideoFile(file, exerciseId, onProgress){
       exerciseId, label: ex.label, kind: ex.type, reps, good,
       score: reps ? Math.round((good / reps) * 100) : null,
       verdicts, corrections, strengths, checkpoints, faults, track,
-      match, fixes, jumps, flipsFixed, bestFeatures: best ? best.features : null,
+      match, fixes, jumps, flipsFixed, bestFeatures: best ? best.features : null, numbers, segs, dropped,
       poseCoverage: framesTotal ? framesWithPose / framesTotal : 0,
       videoUrl: url,              // caller owns this; revoke when the screen tears down
       durationSec: Math.round(duration),

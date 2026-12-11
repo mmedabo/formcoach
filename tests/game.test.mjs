@@ -1,7 +1,7 @@
 // Game analytics tests: colour ball finder, shirt colours, teams, speed,
 // coverage, shot classification. Run: node tests/game.test.mjs
 import assert from "node:assert/strict";
-import { findBallBlobs, colourSignature, similarity, backgroundChange } from "../js/game/colour.js";
+import { findBallBlobs, colourSignature, similarity, cameraMotion } from "../js/game/colour.js";
 import { createTracker, createBallTracker, HEAT_W, homography, projectSafe, COURT_CORNERS } from "../js/game/track.js";
 import { classifyTouch, armShape, createRallyLog } from "../js/game/shots.js";
 
@@ -138,16 +138,19 @@ console.log("game analytics: all tests passed");
 }
 console.log("game analytics: blue-sky check passed");
 
-// 9. Camera motion: a player moving on a still background is a still camera;
-//    a panned frame is a moving camera; a different scene is a cut.
+// 9. Camera motion: still with local motion (leaves, a player, exposure) vs a pan vs a cut.
 {
-  const textured = shift => { const a = new Uint8ClampedArray(W * H * 4);
-    for(let y = 0; y < H; y++) for(let x = 0; x < W; x++){ const v = 40 + (Math.imul((x + shift) * 73856093 ^ y * 19349663, 2654435761) >>> 24) % 180; a.set([v, v, v, 255], (y * W + x) * 4); } return a; };   // random-like texture
-  const bg0 = textured(0), bg1 = textured(0);
-  rect(bg1, 60, 30, 20, 50, [250, 20, 20]);                      // a player appears
-  assert.ok(backgroundChange(bg1, bg0, W, H, [{ x:58, y:28, w:24, h:54 }]) < 0.05, "still camera");
-  assert.ok(backgroundChange(textured(3), bg0, W, H) > 0.25, "panning camera");
-  assert.ok(backgroundChange(frame([10, 10, 10]), frame([240, 240, 240]), W, H) > 0.65, "scene cut");
+  const textured = (shift, gain = 0) => { const a = new Uint8ClampedArray(W * H * 4);
+    for(let y = 0; y < H; y++) for(let x = 0; x < W; x++){ const v = 40 + gain + (Math.imul((x + shift) * 73856093 ^ y * 19349663, 2654435761) >>> 24) % 180; a.set([v, v, v, 255], (y * W + x) * 4); } return a; };   // random-like texture
+  const bg0 = textured(0);
+  const local = textured(0);                                     // a player and swaying "leaves" change, the rest is still
+  rect(local, 60, 30, 20, 50, [250, 20, 20]);
+  for(let y = 5; y < 25; y++) for(let x = 100; x < 140; x++){ const v = (x * y * 7) % 256; local.set([v, v, v, 255], (y * W + x) * 4); }
+  assert.equal(cameraMotion(local, bg0, W, H, [{ x:58, y:28, w:24, h:54 }]).state, "still", "local motion only");
+  assert.notEqual(cameraMotion(textured(0, 30), bg0, W, H).state, "moving", "auto exposure is not motion");
+  const pan = cameraMotion(textured(4), bg0, W, H);
+  assert.equal(pan.state, "moving", "panning camera"); assert.equal(Math.abs(pan.dx), 4);
+  assert.equal(cameraMotion(frame([10, 10, 10]).map((v, i) => i % 4 === 3 ? 255 : (i * 7919) % 256), bg0, W, H).state, "cut", "scene cut");
 }
 // 10. Frozen mode (camera moving): names kept, no distance, speed or coverage counted.
 {
@@ -197,3 +200,52 @@ console.log("game analytics: camera-motion checks passed");
   assert.equal(jumps, 0);
 }
 console.log("game analytics: volleyball rules + jump checks passed");
+// 14. A repeated frame is "same", not "still" (it must not break a run of "moving").
+{
+  const f = frame(); for(let i = 0; i < f.length; i += 4){ const v = (i * 13) % 251; f[i] = f[i+1] = f[i+2] = v; }
+  assert.equal(cameraMotion(f, f.slice(), W, H).state, "same");
+}
+console.log("game analytics: repeated-frame check passed");
+
+// 15. Racket sports: serve, overhead, volley, forehand / backhand, two hits on one side.
+{
+  const { classifyRacketHit, strokeSide, racketFault, createRallyLog: mk } = await import("../js/game/shots.js");
+  const body = (leftX, rightX) => { const lm = Array.from({ length:33 }, () => ({ x:0.5, y:0.5, visibility:0.9 }));
+    lm[11] = { x:leftX, y:0.3, visibility:0.9 }; lm[12] = { x:rightX, y:0.3, visibility:0.9 }; return lm; };
+  const away = body(0.4, 0.6), facing = body(0.6, 0.4);        // back to the camera / facing the camera
+  assert.equal(strokeSide(away, 0.8), "forehand");             // right-hander, ball on their right
+  assert.equal(strokeSide(away, 0.2), "backhand");
+  assert.equal(strokeSide(facing, 0.8), "backhand");           // facing us: image right is their left
+  assert.equal(strokeSide(away, 0.8, true), "backhand");       // left-hander
+  assert.equal(strokeSide(away, 0.51), null);                  // in front of the body: unclear
+  assert.equal(classifyRacketHit({ first:true }).type, "serve");
+  assert.equal(classifyRacketHit({ shape:"one-high", bounced:true }).type, "overhead");
+  assert.equal(classifyRacketHit({ bounced:false, side:"forehand" }).type, "volley");
+  assert.equal(classifyRacketHit({ bounced:true, side:"backhand" }).type, "backhand");
+  assert.equal(classifyRacketHit({ bounced:true }).type, "groundstroke");
+  const log = mk(); log.add({ team:"A", slot:0, type:"serve" });
+  assert.equal(log.bouncedSinceLast, false); log.bounce(); assert.equal(log.bouncedSinceLast, true);
+  assert.equal(racketFault(log, "A"), "twice"); assert.equal(racketFault(log, "B"), null);
+  log.add({ team:"B", slot:2, type:"forehand" }); assert.equal(log.bouncedSinceLast, false, "a hit clears the bounce");
+}
+// 16. Tennis court: the tracker and on-court filter use the sport's size.
+{
+  const { GAME_SPORTS } = await import("../js/game/sports.js");
+  const { onCourt, courtCorners } = await import("../js/game/track.js");
+  const t = GAME_SPORTS.tennis;
+  assert.ok(onCourt([20, 9], 1, t.court) && !onCourt([20, 9]), "20 m is on a tennis court, not a beach court");
+  assert.deepEqual(courtCorners(t.court)[2], [23.77, 10.97]);
+  const tr = createTracker({ court:t.court, maxPlayers:2 });
+  for(let f = 0; f < 40; f++) tr.update([[3, 5], [20, 5]], f / 30);
+  assert.deepEqual(tr.players.map(p => p.team).sort(), ["A", "B"], "singles: one player per side");
+}
+console.log("game analytics: tennis / padel checks passed");
+// 17. A rally that ends with the ball standing still (picked up, resting) still counts.
+{
+  const bt = createBallTracker({ scale:720 });
+  for(let f = 0; f < 60; f++){ const t = f / 30; bt.update([{ x:300 + 100 * t, y:300 + 40 * Math.sin(3 * t), score:0.8 }], t); }   // 2 s in play
+  for(let f = 60; f < 90; f++) bt.update([{ x:500, y:300, score:0.8 }], f / 30);                                              // then still
+  for(let f = 90; f < 150; f++) bt.update([], f / 30);
+  assert.equal(bt.state.rallies, 1, "the rally before the still part counts");
+}
+console.log("game analytics: still-ending rally check passed");

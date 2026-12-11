@@ -23,20 +23,21 @@ export function rgbToHsv(r, g, b){
 
 // Beach balls are yellow + blue (+ white). White alone matches sand glare and
 // sky, so only the coloured panels seed a blob; the closing step joins them.
-const BALL_COLOURS = [
+const BALL_COLOURS = [                  // default: volleyball (sports.js has each sport's ball)
   { h:[38, 72],   s:0.40, v:0.45 },     // yellow
   { h:[190, 245], s:0.40, v:0.25 },     // blue
 ];
-const isBallColour = (r, g, b) => {
+const isColour = (colours, r, g, b) => {
   const [h, s, v] = rgbToHsv(r, g, b);
-  return BALL_COLOURS.some(c => h >= c.h[0] && h <= c.h[1] && s >= c.s && v >= c.v);
+  return colours.some(c => h >= c.h[0] && h <= c.h[1] && s >= c.s && v >= c.v);
 };
 const MOTION = 28;          // grey-level change that counts as motion
 
 // cur, prev, prev2: RGBA arrays (w×h) of this frame and the 2 before it.
-// exclude: boxes [{x,y,w,h}] to skip (players' legs).
+// exclude: boxes [{x,y,w,h}] to skip (players' legs). colours / minR: the
+// sport's ball (default volleyball); minR as a fraction of frame height.
 // Returns [{ x, y, r, score }] in the same pixel units, best first.
-export function findBallBlobs(cur, prev, w, h, { prev2 = null, exclude = [] } = {}){
+export function findBallBlobs(cur, prev, w, h, { prev2 = null, exclude = [], colours = BALL_COLOURS, minR: minRFrac = 0.004 } = {}){
   // Only pixels that are ball-coloured AND moving count. A still blue sky or a
   // blue court then never joins the ball, and a ball at rest is not in play.
   // 3-frame difference: a pixel must differ from BOTH earlier frames, so the
@@ -48,7 +49,7 @@ export function findBallBlobs(cur, prev, w, h, { prev2 = null, exclude = [] } = 
     const g = grey(cur, p);
     if(Math.abs(g - grey(prev, p)) <= MOTION) continue;
     if(prev2 && Math.abs(g - grey(prev2, p)) <= MOTION) continue;
-    if(isBallColour(cur[p], cur[p+1], cur[p+2])) mask[i] = 1;
+    if(isColour(colours, cur[p], cur[p+1], cur[p+2])) mask[i] = 1;
   }
   // 2 px square dilation joins the yellow and blue panels across the white panels
   const dilate = src => {
@@ -63,7 +64,7 @@ export function findBallBlobs(cur, prev, w, h, { prev2 = null, exclude = [] } = 
     return d;
   };
   const joined = dilate(dilate(mask));
-  const minR = Math.max(1.5, 0.004 * h), maxR = 0.05 * h;    // ball diameter 0.8–10 % of frame height
+  const minR = Math.max(1, minRFrac * h), maxR = 0.05 * h;    // ball diameter 0.8–10 % of frame height
   const seen = new Uint8Array(n), out = [];
   for(let s = 0; s < n; s++){
     if(!joined[s] || seen[s]) continue;
@@ -120,17 +121,57 @@ export function similarity(a, b){
 }
 
 // ---- Camera motion -------------------------------------------------------------
-// Share of background pixels (outside the players' boxes) that changed since the
-// last frame. A tripod: a few % (wind, waves). A panning phone: most of them.
-// A scene cut: nearly all. Samples every 2nd pixel in each direction.
-export function backgroundChange(cur, prev, w, h, exclude = []){
-  if(!prev) return 0;
-  let changed = 0, total = 0;
-  for(let y = 0; y < h; y += 2) for(let x = 0; x < w; x += 2){
-    if(exclude.some(b => x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h)) continue;
-    const p = (y * w + x) * 4;
-    const d = Math.abs(cur[p] + cur[p+1] + cur[p+2] - prev[p] - prev[p+1] - prev[p+2]) / 3;
-    total++; if(d > 18) changed++;
+// Estimates the GLOBAL shift of the background between two frames (players'
+// boxes excluded). A panning camera shifts everything one way, so some shift
+// matches much better than none. Local motion (palm trees, waves, people) does
+// not move together, so no shift beats "none": the camera is still. Brightness
+// changes (auto exposure) are removed first by comparing each frame minus its
+// own mean. Works on a half-size grey grid; shifts up to ±MAX_SHIFT grid cells.
+// Returns { state: "same" | "still" | "moving" | "cut", dx, dy, sad0, sad }.
+// "same" = a repeated frame (the camera or the recording delivered no new one):
+// it says nothing about motion.
+const MAX_SHIFT = 6;
+function greyGrid(rgba, w, h){
+  const gw = w >> 1, gh = h >> 1, g = new Float32Array(gw * gh);
+  let sum = 0;
+  for(let y = 0; y < gh; y++) for(let x = 0; x < gw; x++){
+    const p = ((y * 2) * w + x * 2) * 4, v = (rgba[p] + rgba[p+1] + rgba[p+2]) / 3;
+    g[y * gw + x] = v; sum += v;
   }
-  return total ? changed / total : 0;
+  const mean = sum / g.length;
+  for(let i = 0; i < g.length; i++) g[i] -= mean;
+  return { g, gw, gh };
+}
+export function cameraMotion(cur, prev, w, h, exclude = []){
+  if(!prev) return { state:"still", dx:0, dy:0, sad0:0, sad:0 };
+  const A = greyGrid(cur, w, h), B = greyGrid(prev, w, h), { gw, gh } = A;
+  const skip = new Uint8Array(gw * gh);                      // players move on their own: leave them out
+  for(const b of exclude){
+    for(let y = Math.max(0, Math.floor(b.y / 2)); y < Math.min(gh, Math.ceil((b.y + b.h) / 2)); y++)
+      for(let x = Math.max(0, Math.floor(b.x / 2)); x < Math.min(gw, Math.ceil((b.x + b.w) / 2)); x++) skip[y * gw + x] = 1;
+  }
+  const sadAt = (dx, dy) => {
+    let s = 0, n = 0;
+    for(let y = MAX_SHIFT; y < gh - MAX_SHIFT; y += 2) for(let x = MAX_SHIFT; x < gw - MAX_SHIFT; x += 2){
+      const i = y * gw + x;
+      if(skip[i]) continue;
+      s += Math.abs(A.g[i] - B.g[(y - dy) * gw + (x - dx)]); n++;
+    }
+    return n ? s / n : 0;
+  };
+  const sad0 = sadAt(0, 0);
+  if(sad0 < 1.5) return { state:"same", dx:0, dy:0, sad0, sad:sad0 };
+  let best = { dx:0, dy:0, sad:sad0 };
+  for(let dy = -MAX_SHIFT; dy <= MAX_SHIFT; dy++) for(let dx = -MAX_SHIFT; dx <= MAX_SHIFT; dx++){
+    if(!dx && !dy) continue;
+    const s = sadAt(dx, dy);
+    if(s < best.sad) best = { dx, dy, sad:s };
+  }
+  let state = "still";
+  const atEdge = Math.abs(best.dx) === MAX_SHIFT || Math.abs(best.dy) === MAX_SHIFT;
+  if(best.sad > 40) state = "cut";                           // nothing lines up: a different scene
+  else if((best.dx || best.dy) && best.sad < 0.8 * sad0 && sad0 > 4) state = "moving";
+  else if(atEdge && sad0 > 12) state = "moving";             // a pan faster than the search range
+  else if(sad0 > 25) state = "moving";                       // too fast to line up (blur), but not a new scene
+  return { state, dx:best.dx * 2, dy:best.dy * 2, sad0, sad:best.sad };
 }

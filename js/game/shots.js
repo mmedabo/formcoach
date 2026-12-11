@@ -55,9 +55,11 @@ export function classifyTouch(t){
 
 // Rally bookkeeping: which touch of its team this is, and the last shot.
 export function createRallyLog(){
-  let touches = [];
+  let touches = [], bounces = 0;                  // bounces since the last touch (racket sports)
   return {
-    reset(){ touches = []; },
+    reset(){ touches = []; bounces = 0; },
+    bounce(){ bounces++; },
+    get bouncedSinceLast(){ return bounces > 0; },
     get touches(){ return touches; },
     teamTouch(team){
       let n = 1;
@@ -65,7 +67,7 @@ export function createRallyLog(){
       return n;
     },
     get last(){ return touches[touches.length - 1] || null; },
-    add(entry){ touches.push(entry); },
+    add(entry){ touches.push(entry); bounces = 0; },
   };
 }
 
@@ -82,3 +84,41 @@ export function touchFault(log, team, slot){
   return null;
 }
 export const FAULT_LABEL = { four:"4th touch?", double:"Double contact?" };
+
+// ---- Racket sports (tennis, padel) ----------------------------------------------
+// One hit per side, then the other side. Per hit:
+//   · the first hit of a rally is the serve;
+//   · a wrist above the head = overhead (smash, bandeja, víbora in padel);
+//   · no bounce since the last hit = volley (the ball was taken in the air);
+//   · else forehand or backhand, from which side of the body the ball is met.
+// Bounces come from the ball tracker: a direction change with no player near.
+export const RACKET_SHOTS = ["serve", "forehand", "backhand", "volley", "overhead", "groundstroke"];
+export const RACKET_LABEL = { serve:"Serve", forehand:"Forehand", backhand:"Backhand", volley:"Volley",
+  overhead:"Overhead", groundstroke:"Groundstroke" };
+
+// Forehand or backhand from a pose on a crop of the player (crop-normalized
+// coordinates) and the ball's x in the same coordinates. Facing: when the
+// person's left shoulder is on the image's left, they face away from the camera,
+// so image right = their right. Right-handed unless lefty.
+export function strokeSide(lm, ballX, lefty = false){
+  const v = i => lm && lm[i] && (lm[i].visibility ?? 1) > 0.5;
+  if(!v(11) || !v(12) || ballX == null) return null;
+  const centre = (lm[11].x + lm[12].x) / 2, facingAway = lm[11].x < lm[12].x;
+  if(Math.abs(ballX - centre) < 0.03) return null;            // in front of the body: unclear
+  const ballOnTheirRight = (ballX > centre) === facingAway;
+  return ballOnTheirRight !== lefty ? "forehand" : "backhand";
+}
+// h: { first, shape (armShape), side (strokeSide), bounced (since the last hit) }
+export function classifyRacketHit({ first, shape, side, bounced }){
+  if(first) return { type:"serve", by:"order" };
+  if(shape === "one-high" || shape === "both-high") return { type:"overhead", by:"pose" };
+  if(!bounced) return { type:"volley", by:"ball" };
+  return side ? { type:side, by:"pose" } : { type:"groundstroke", by:"ball" };
+}
+// Possible fault: the same side hits twice in a row (also doubles partners).
+export function racketFault(log, team){
+  if(team === "?") return null;
+  const last = log.last;
+  return last && last.team === team ? "twice" : null;
+}
+FAULT_LABEL.twice = "Two hits on one side?";

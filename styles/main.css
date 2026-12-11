@@ -577,3 +577,16 @@ body.coach-fs .topbar{display:none}
 .team-key{margin-left:8px;display:inline-flex;align-items:center;gap:4px}
 .team-key i{display:inline-block;width:9px;height:9px;border-radius:2px;background:var(--tc);margin-left:4px}
 .gp-fault{flex-basis:100%;font:600 .72rem var(--mono);letter-spacing:.04em;text-transform:uppercase;color:var(--warn)}
+
+/* ===== Results — rep numbers + share ===== */
+.rn-inputs{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:14px}
+.rn-inputs .label{display:grid;gap:6px}
+.rn-inputs input{font:500 .9rem var(--sans);letter-spacing:0;text-transform:none}
+.rn-wrap{overflow-x:auto;margin:0 -4px}
+.rn{width:100%;border-collapse:collapse;font:500 .84rem var(--sans);color:var(--ink);white-space:nowrap}
+.rn th{font:600 .62rem var(--mono);letter-spacing:.06em;text-transform:uppercase;color:var(--muted);text-align:left;padding:6px 8px;border-bottom:1px solid var(--line)}
+.rn td{padding:7px 8px;border-bottom:1px solid var(--line)}
+.rn td.ok{color:var(--good);font-weight:700}.rn td.bad{color:#ff5a5a;font-weight:700}
+.rn-loss td{color:var(--muted)}.rn-loss b{color:var(--accent)}
+.rn-notes{list-style:none;margin:10px 0 0;padding:0;display:grid;gap:6px;font-size:.86rem;line-height:1.45}
+.rn-notes .ok{color:var(--good)}.rn-notes .bad{color:var(--warn)}
