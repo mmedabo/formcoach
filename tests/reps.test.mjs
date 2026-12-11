@@ -57,3 +57,34 @@ assert.equal(out.drills.length, 2, "one drill per failed check");
 assert.equal(out.drills[0], "Goblet squat to a box at knee height, 3 × 8");
 assert.equal(repNumbers(track, [r1.seg], "squat").drills.length, 3, "nothing failed: 3 standard drills");
 console.log("reps.js: drill checks passed");
+// Phantom reps: too little travel, or a jump to another person, is not a real rep.
+{
+  assert.equal(out.reps.every(x => x.real), true, "the 3 test reps are real");
+  const tiny = rep(8, 168, 1, 1);                                  // knee only 175° → 168°: jitter
+  assert.equal(repNumbers(tiny.frames, [tiny.seg], "squat").reps[0].real, false, "too little travel");
+  const sw = rep(11, 90, 1, 1);                                    // a real-looking rep, but mid-rep the pose jumps across the frame
+  sw.frames.forEach((f, i) => { if(i > 25 && i < 35) f.lm.forEach(p => { p.x += 0.4; }); });
+  assert.equal(repNumbers(sw.frames, [sw.seg], "squat").reps[0].real, false, "jump to another person");
+}
+console.log("reps.js: phantom-rep checks passed");
+// Pose noise on a person standing still: enough "travel", but back and forth — not a rep.
+{
+  const frames = [];
+  for(let f = 0; f <= 30; f++) frames.push({ t:20 + f / 15, lm: squatter(175 - (f % 2 ? 60 : 0) * (f % 4 === 1 ? 1 : 0.6)) });   // jumps up and down every frame
+  assert.equal(repNumbers(frames, [{ start:20, bottom:21, end:22 }], "squat").reps[0].real, false, "noise is not a rep");
+}
+console.log("reps.js: noise check passed");
+// Angle noise: the knee "bends" to 50° but the hips barely move — not a real rep.
+{
+  const frames = [];
+  for(let f = 0; f <= 30; f++){
+    const lm = squatter(175), k = Math.sin(Math.PI * f / 30);
+    for(const i of [23, 24, 11, 12, 0]) lm[i] = { ...lm[i], y: lm[i].y + 0.05 * k };          // hips drop only 0.05 (6 %)
+    lm[25] = lm[26] = { x: 0.5 + 0.35 * k, y: (lm[23].y + 0.9) / 2, visibility:0.95 };        // but the knee point swings out: ~60°
+    frames.push({ t:30 + f / 15, lm });
+  }
+  const x = repNumbers(frames, [{ start:30, bottom:31, end:32 }], "squat").reps[0];
+  assert.ok(x.bottomAngle < 75, `bottom ${x.bottomAngle}`);
+  assert.equal(x.real, false, "bend without the matching hip drop");
+}
+console.log("reps.js: consistency check passed");

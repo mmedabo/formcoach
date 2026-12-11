@@ -49,10 +49,15 @@ const lean = lm => FEATURES.trunkLean.get(lm);
 const bodyLine = lm => sideAngle(lm, "sh", "hip", "ankle");
 
 // Checks: { name, value(m) → number, pass(v) → bool, fix } per exercise.
+// minTravel: the key point must move at least this % of body height, or the
+// "rep" was pose jitter, not a rep (repNumbers also checks smoothness and jumps).
+// chain: the two segments around the graded joint as a share of height (thigh +
+// shin, or upper arm + forearm). The key point must drop at least 40 % of what
+// the joint's bend implies, else the angle came from pose noise.
 // m = the rep's measurements (angles at bottom/top, lean, times …).
 export const REP_SPECS = {
   squat: {
-    point:"hip", joint:["hip", "knee", "ankle"], upFirst:false,
+    point:"hip", joint:["hip", "knee", "ankle"], upFirst:false, minTravel:4, chain:0.49,
     checks:[
       { name:"Depth: knee ≤ 100° at the bottom", value:m => m.bottomAngle, pass:v => v <= 100, unit:"°", fix:"Sit deeper — aim for thighs near parallel.", drill:"Goblet squat to a box at knee height, 3 × 8" },
       { name:"Full lockout: knee ≥ 160° at the top", value:m => m.topAngle, pass:v => v >= 160, unit:"°", fix:"Stand all the way up between reps.", drill:"Squat with a 1-second pause standing tall, 3 × 8" },
@@ -61,7 +66,7 @@ export const REP_SPECS = {
     ],
   },
   pushup: {
-    point:"shoulder", joint:["sh", "el", "wr"], upFirst:false,
+    point:"shoulder", joint:["sh", "el", "wr"], upFirst:false, minTravel:4, chain:0.33,
     checks:[
       { name:"Depth: elbow ≤ 95° at the bottom", value:m => m.bottomAngle, pass:v => v <= 95, unit:"°", fix:"Lower further — chest toward the floor.", drill:"Push-ups to a yoga block under the chest, 3 × 8" },
       { name:"Lockout: elbow ≥ 155° at the top", value:m => m.topAngle, pass:v => v >= 155, unit:"°", fix:"Push all the way up — straight arms at the top.", drill:"Plank push-ups (hold 1 s at the top), 3 × 10" },
@@ -70,7 +75,7 @@ export const REP_SPECS = {
     ],
   },
   lunge: {
-    point:"hip", joint:["hip", "knee", "ankle"], upFirst:false,
+    point:"hip", joint:["hip", "knee", "ankle"], upFirst:false, minTravel:4, chain:0.49,
     checks:[
       { name:"Depth: knee ≤ 105° at the bottom", value:m => m.bottomAngle, pass:v => v <= 105, unit:"°", fix:"Sink lower — front thigh toward parallel.", drill:"Split-squat hold at the bottom, 3 × 20 s each side" },
       { name:"Full lockout: knee ≥ 160° at the top", value:m => m.topAngle, pass:v => v >= 160, unit:"°", fix:"Stand tall between reps.", drill:"Reverse lunge with a pause standing, 3 × 8 each side" },
@@ -79,7 +84,7 @@ export const REP_SPECS = {
     ],
   },
   bridge: {
-    point:"hip", joint:["sh", "hip", "knee"], upFirst:true,
+    point:"hip", joint:["sh", "hip", "knee"], upFirst:true, minTravel:4,
     checks:[
       { name:"Lockout: hip ≥ 165° at the top", value:m => m.topAngle, pass:v => v >= 165, unit:"°", fix:"Squeeze your glutes to full hip extension.", drill:"Glute bridge with a 2-second squeeze, 3 × 12" },
       { name:"Full range: hip ≤ 140° at the start", value:m => m.bottomAngle, pass:v => v <= 140, unit:"°", fix:"Lower your hips all the way between reps.", drill:"Glute bridge touching the floor every rep, 3 × 10" },
@@ -104,6 +109,23 @@ export function repNumbers(track, segs, exerciseId, heightCm = null){
     const bottom = at(s.bottom), top = at(s.upFirst ? s.start : s.end);
     const ys = frames.map(f => yOf(f.lm));
     const rom = ys.length ? Math.max(...ys) - Math.min(...ys) : 0;
+    // A real rep: enough travel, and no jump between frames (the pose model
+    // switching to another person in the frame looks like a sudden jump).
+    const xOf = lm => spec.point === "hip" ? (lm[23].x + lm[24].x) / 2 * k(lm) : (lm[11].x + lm[12].x) / 2 * k(lm);
+    let jump = 0;
+    for(let j = 1; j < frames.length; j++)
+      jump = Math.max(jump, Math.hypot(xOf(frames[j].lm) - xOf(frames[j - 1].lm), yOf(frames[j].lm) - yOf(frames[j - 1].lm)));
+    // Smooth: a rep goes down once and up once, so its path is about 2 × its
+    // range; pose noise goes back and forth, so its path is many times its range.
+    let path = 0;
+    for(let j = 1; j < ys.length; j++) path += Math.abs(ys[j] - ys[j - 1]);
+    const smooth = path > 0 ? 2 * rom / path : 1;
+    // Consistent: a bend from θtop to θbottom lowers the key point by about
+    // chain·(cos tilt_top − cos tilt_bottom), tilt = (180° − θ) / 2 per segment.
+    const tb = ang(bottom.lm), tt = ang(top.lm), tilt = th => (180 - th) / 2 * Math.PI / 180;
+    const expected = spec.chain && tb != null && tt != null ? spec.chain * (Math.cos(tilt(tt)) - Math.cos(tilt(tb))) : 0;
+    const consistent = !bodyU || rom / bodyU >= 0.4 * expected;
+    const real = !bodyU || (rom / bodyU * 100 >= spec.minTravel && jump < 0.15 * bodyU && smooth >= 0.45 && consistent);
     // concentric (the effort up): bottom → end; for a bridge start → top
     const [c0, c1] = spec.upFirst ? [s.start, s.bottom] : [s.bottom, s.end];
     const conc = frames.filter(f => f.t >= c0 && f.t <= c1);
@@ -126,7 +148,7 @@ export function repNumbers(track, segs, exerciseId, heightCm = null){
       romBody: bodyU ? +(rom / bodyU * 100).toFixed(1) : null,   // % of body height (no height needed)
       peakRel: peak, time: +m.time.toFixed(2),
       bottomAngle: m.bottomAngle == null ? null : Math.round(m.bottomAngle), topAngle: m.topAngle == null ? null : Math.round(m.topAngle),
-      lean: m.lean == null ? null : Math.round(m.lean), checks,
+      lean: m.lean == null ? null : Math.round(m.lean), checks, real,
     };
   });
   const first = reps[0].peakRel, last = reps[reps.length - 1].peakRel;

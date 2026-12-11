@@ -157,15 +157,16 @@ export function cineOutput(r){
       </div>
     </div>
     ${coverageWarn}
+    ${r.dropped ? `<p class="cine-warn">Ignored ${r.dropped} ${r.dropped === 1 ? "movement" : "movements"} that ${r.dropped === 1 ? "was" : "were"} not a full rep: too small, or the tracking jumped to another person. Film one person, whole body in frame.</p>` : ""}
     ${matchCard}
     ${jumpCard}
     ${numbersCard(r)}
-    <div class="cine-card share"><h4>Share</h4>
+    ${r.reps ? `<div class="cine-card share"><h4>Share</h4>
       <p class="micro">Made on your device: the coach video (your clip with the lines drawn on and a score panel, 1080 × 1350) and a one-page coach report.</p>
       <div class="match-actions">
         <button type="button" class="coach-btn small" id="shareVideo">Share coach video</button>
         <button type="button" class="coach-btn small" id="shareReport">Share report image</button>
-      </div><p class="micro" id="shareState"></p></div>
+      </div><p class="micro" id="shareState"></p></div>` : ""}
     <div class="cine-grid">
       <div class="cine-card muscles">
         <h4>Muscles worked</h4>

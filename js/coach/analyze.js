@@ -121,6 +121,21 @@ export async function analyzeVideoFile(file, exerciseId, onProgress, { heightCm 
     }
     if(onProgress) onProgress(1);
 
+    // Workout reps: drop "reps" that were not real (too little travel, or the
+    // pose jumped to another person), then measure the real ones.
+    let numbers = null, dropped = 0;
+    if(!isSkill && segs.length === verdicts.length){
+      const first = repNumbers(track, segs, exerciseId, heightCm);
+      const keep = first ? first.reps.map(x => x.real) : verdicts.map(() => true);
+      dropped = keep.filter(k => !k).length;
+      if(dropped){
+        const kept = verdicts.filter((v, i) => keep[i]), renum = new Map(kept.map((v, i) => [v.rep, i + 1]));
+        faults.splice(0, faults.length, ...faults.filter(f => renum.has(f.rep)).map(f => ({ ...f, rep: renum.get(f.rep) })));
+        verdicts.splice(0, verdicts.length, ...kept.map(v => ({ ...v, rep: renum.get(v.rep) })));
+        segs.splice(0, segs.length, ...segs.filter((s, i) => keep[i]));
+      }
+      numbers = segs.length ? repNumbers(track, segs, exerciseId, heightCm) : null;
+    }
     const reps = verdicts.length;
     const good = verdicts.filter(v => v.good).length;
     const corrections = tally(verdicts.filter(v => !v.good).map(v => v.msg));
@@ -132,7 +147,7 @@ export async function analyzeVideoFile(file, exerciseId, onProgress, { heightCm 
     const fixes = tally(verdicts.flatMap(v => v.fixes));
     const best = matched.length ? matched.reduce((a, b) => b.match > a.match ? b : a) : null;
     const jumps = exerciseId === "spike" ? spikeTimeline(track).map(({ contactLm, ...j }) => j) : [];
-    const numbers = isSkill ? null : repNumbers(track, segs, exerciseId, heightCm);   // per-rep table + score
+
 
     const checkpoints = isSkill
       ? ex.criteria.map((c, i) => ({ name: c.name, met: framesWithPose > 0 && S.critPass[i] / framesWithPose > 0.25 }))
@@ -142,7 +157,7 @@ export async function analyzeVideoFile(file, exerciseId, onProgress, { heightCm 
       exerciseId, label: ex.label, kind: ex.type, reps, good,
       score: reps ? Math.round((good / reps) * 100) : null,
       verdicts, corrections, strengths, checkpoints, faults, track,
-      match, fixes, jumps, flipsFixed, bestFeatures: best ? best.features : null, numbers, segs,
+      match, fixes, jumps, flipsFixed, bestFeatures: best ? best.features : null, numbers, segs, dropped,
       poseCoverage: framesTotal ? framesWithPose / framesTotal : 0,
       videoUrl: url,              // caller owns this; revoke when the screen tears down
       durationSec: Math.round(duration),
