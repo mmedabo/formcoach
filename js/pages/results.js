@@ -8,6 +8,8 @@
 
 import { EXERCISES, takeRecordedClip, saveReference } from "../coach/coach.js";
 import { analyzeVideoFile } from "../coach/analyze.js";
+import { repNumbers } from "../coach/reps.js";
+import { makeCoachVideo, makeReportImage, shareOrSave } from "./share.js";
 import { getDemoProvider, describeFocus, drawPose, FOCUS } from "../coach/demo.js";
 
 // Which muscles each movement works (presentation only — lives with the output).
@@ -79,6 +81,24 @@ function scoreRing(score){
   </svg>`;
 }
 
+// Rep numbers (workout reps): one row per rep, speed loss, strong points, fix, drills.
+export function numbersCard(r){
+  const n = r.numbers;
+  if(!n) return "";
+  const cm = !!n.heightCm, esc = x => String(x).replace(/[&<>"]/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;" }[c]));
+  const cell = v => v == null ? "—" : v;
+  return `<div class="cine-card numbers" id="numbersCard"><h4>Rep numbers <span class="micro">${cm ? `height ${n.heightCm} cm` : "add your height for cm and m/s"}</span></h4>
+    <div class="rn-wrap"><table class="rn"><thead><tr><th>Rep</th><th>Score</th><th>Bottom</th><th>Top</th><th>${cm ? "Range cm" : "Range %"}</th>
+      ${cm ? "<th>Peak m/s</th><th>Avg m/s</th>" : ""}<th>Time s</th><th>Lean</th></tr></thead><tbody>${
+      n.reps.map(x => `<tr><td>${x.rep}</td><td class="${x.score >= 75 ? "ok" : "bad"}" title="${esc(x.checks.map(c => `${c.pass ? "✓" : "✗"} ${c.name}${c.value != null ? ` (${c.value}${c.unit})` : ""}`).join("\n"))}">${cell(x.score)}</td>
+        <td>${cell(x.bottomAngle)}°</td><td>${cell(x.topAngle)}°</td><td>${cell(cm ? x.romCm : x.romBody)}</td>
+        ${cm ? `<td>${cell(x.peakMs)}</td><td>${cell(x.avgMs)}</td>` : ""}<td>${x.time}</td><td>${cell(x.lean)}°</td></tr>`).join("")}
+      ${n.speedLoss != null ? `<tr class="rn-loss"><td colspan="${cm ? 9 : 7}">Speed lost from the first to the last rep: <b>${n.speedLoss}%</b></td></tr>` : ""}</tbody></table></div>
+    <ul class="rn-notes">${n.strong.map(s => `<li class="ok">✓ ${esc(s)}</li>`).join("")}${n.fix ? `<li class="bad">Main fix: ${esc(n.fix)}</li>` : ""}</ul>
+    ${n.drills.length ? `<h4 class="sub">Drills for next week</h4><ul class="rn-notes">${n.drills.map(d => `<li>• ${esc(d)}</li>`).join("")}</ul>` : ""}
+    <p class="micro">Score = share of the checks the rep passed (hover a score for its checks). Common coaching guidelines, not medical advice.</p></div>`;
+}
+
 export function cineOutput(r){
   const muscleChips = (MUSCLES[r.exerciseId] || [])
     .map(m => `<span class="m-chip">${MUSCLE_NAME[m] || m}</span>`).join("");
@@ -139,6 +159,13 @@ export function cineOutput(r){
     ${coverageWarn}
     ${matchCard}
     ${jumpCard}
+    ${numbersCard(r)}
+    <div class="cine-card share"><h4>Share</h4>
+      <p class="micro">Made on your device: the coach video (your clip with the lines drawn on and a score panel, 1080 × 1350) and a one-page coach report.</p>
+      <div class="match-actions">
+        <button type="button" class="coach-btn small" id="shareVideo">Share coach video</button>
+        <button type="button" class="coach-btn small" id="shareReport">Share report image</button>
+      </div><p class="micro" id="shareState"></p></div>
     <div class="cine-grid">
       <div class="cine-card muscles">
         <h4>Muscles worked</h4>
@@ -306,6 +333,10 @@ export function renderResults(app, ctx){
   <div class="results-grid">
     <div class="panel results-input">
       <div class="panel-title"><h3>Your clip</h3><span class="micro" id="resState">Pick a movement</span></div>
+      <div class="rn-inputs">
+        <label class="label">Athlete name<input type="text" id="athName" placeholder="Optional — for the report" autocomplete="off"></label>
+        <label class="label">Height (cm)<input type="number" id="athHeight" min="100" max="230" step="1" placeholder="e.g. 175"></label>
+      </div>
       <label class="label" style="margin-bottom:6px">Movement</label>
       <div class="exercise-picker" id="exPicker"><div class="picker-row">${
         ids.map(id => `<button type="button" data-ex="${id}" class="${id===current?"active":""}">${EXERCISES[id].label}</button>`).join("")
@@ -340,6 +371,47 @@ export function renderResults(app, ctx){
     stop:$("#btnStop"), facing:$("#btnFacing"), file:$("#fileInput"), progWrap:$("#progWrap"), progBar:$("#progBar"), filmTip:$("#filmTip") };
 
   let objUrl = null, recStream = null, recorder = null, recChunks = [], recTimer = null, busy = false, playerCleanup = null;
+  let last = null;                                  // the last analysis, for the height update and sharing
+
+  // Athlete name and height: remembered on this device (convenience only).
+  const store = { get:k => { try{ return localStorage.getItem(k) || ""; }catch(e){ return ""; } },
+                  set:(k, v) => { try{ localStorage.setItem(k, v); }catch(e){} } };
+  const nameEl = app.querySelector("#athName"), heightEl = app.querySelector("#athHeight");
+  nameEl.value = store.get("fc_athlete_name"); heightEl.value = store.get("fc_height_cm");
+  const heightCm = () => { const h = +heightEl.value; return h >= 100 && h <= 230 ? h : null; };
+  nameEl.addEventListener("input", () => store.set("fc_athlete_name", nameEl.value.trim()));
+  heightEl.addEventListener("change", () => {
+    store.set("fc_height_cm", heightCm() ? String(heightCm()) : "");
+    if(!last || !last.segs) return;                 // recompute the table in cm / m/s, no re-analysis needed
+    last.numbers = repNumbers(last.track, last.segs, last.exerciseId, heightCm());
+    const card = els.out.querySelector("#numbersCard");
+    if(card && last.numbers) card.outerHTML = numbersCard(last);
+  });
+
+  // Share: the coach video and the report image, made on the device.
+  function wireShare(r){
+    const vBtn = els.out.querySelector("#shareVideo"), pBtn = els.out.querySelector("#shareReport"), st = els.out.querySelector("#shareState");
+    const stamp = new Date().toISOString().slice(0, 10), base = `formcoach-${r.exerciseId}-${stamp}`;
+    const tell = msg => { if(st) st.textContent = msg; };
+    if(vBtn) vBtn.addEventListener("click", async () => {
+      vBtn.disabled = true; tell("Making the coach video — it plays the clip once…");
+      try{
+        const { blob, ext } = await makeCoachVideo(r, objUrl, { onProgress:p => tell(`Making the coach video… ${Math.round(p * 100)}%`) });
+        const how = await shareOrSave(blob, `${base}.${ext}`, `${r.label} — coach video`);
+        tell(how === "shared" ? "Shared." : how === "saved" ? `Saved ${base}.${ext}.` : "");
+      }catch(e){ console.error(e); tell(e.message || "Couldn't make the video."); }
+      vBtn.disabled = false;
+    });
+    if(pBtn) pBtn.addEventListener("click", async () => {
+      pBtn.disabled = true; tell("Making the report…");
+      try{
+        const blob = await makeReportImage(r, objUrl, { name: nameEl.value.trim() });
+        const how = await shareOrSave(blob, `${base}-report.png`, `${r.label} — coach report`);
+        tell(how === "shared" ? "Shared." : how === "saved" ? `Saved ${base}-report.png.` : "");
+      }catch(e){ console.error(e); tell("Couldn't make the report."); }
+      pBtn.disabled = false;
+    });
+  }
   let facing = "user";   // "user" = front (selfie) camera, "environment" = back camera
 
   function setState(t){ els.state.textContent = t; }
@@ -361,7 +433,9 @@ export function renderResults(app, ctx){
     setState("Analysing…");
     els.out.innerHTML = `<div class="empty-state">Analysing your ${EXERCISES[current].label.toLowerCase()} clip… this runs frame-by-frame on your device.</div>`;
     try{
-      const r = await analyzeVideoFile(fileOrBlob, current, p => { els.progBar.style.width = Math.round(p*100) + "%"; });
+      const r = await analyzeVideoFile(fileOrBlob, current, p => { els.progBar.style.width = Math.round(p*100) + "%"; }, { heightCm: heightCm() });
+      if(r.numbers && r.numbers.avgScore != null) r.score = r.numbers.avgScore;   // workout reps: score from the checks
+      last = r;
       if(playerCleanup){ playerCleanup(); playerCleanup = null; }
       clearObjUrl(); objUrl = r.videoUrl;
       // input panel returns to a done state; the clip now lives in the player
@@ -370,6 +444,7 @@ export function renderResults(app, ctx){
       els.empty.innerHTML = `<b>Clip analysed ✓</b>Your correction report is on the right. Add another clip anytime.`;
       els.out.innerHTML = playerHTML(r) + cineOutput(r);
       playerCleanup = wirePlayer(els.out, r, objUrl);
+      wireShare(r);
       const setModel = els.out.querySelector("#setModel"), resetModel = els.out.querySelector("#resetModel");
       if(setModel) setModel.addEventListener("click", () => {
         setState(saveReference(r.exerciseId, r.bestFeatures) ? "Model saved — the next clip is compared with it" : "Couldn't save the model");
