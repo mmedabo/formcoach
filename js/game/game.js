@@ -15,6 +15,10 @@
 //  beach touch-rule flags (4th touch, double contact); pose on a crop of that
 //  player grades the shot against the form model (form.js). Jumps per player
 //  (count, height from air time) work in both modes.
+//  Review & grade (review.js): for a loaded clip, every detected touch is
+//  logged; the coach steps through them, grades 0–3, taps who won each rally
+//  → per-player ranking, 2v2 serve targeting and side-out %, CSV export.
+//  Landing chart: where each rally's ball was last seen, on the court map.
 //  mountGame(container) builds the UI; unmountGame() stops the camera.
 // ============================================================================
 
@@ -26,6 +30,7 @@ import { findBallBlobs, colourSignature, cameraMotion } from "./colour.js";
 import { classifyTouch, armShape, createRallyLog, touchFault, SHOTS, SHOT_LABEL, FORM_MODEL, FAULT_LABEL,
   classifyRacketHit, strokeSide, racketFault, RACKET_SHOTS, RACKET_LABEL } from "./shots.js";
 import { GAME_SPORTS, gameSport } from "./sports.js";
+import { createReview, ranking, serveReceive, toCsv, GRADE_HELP } from "./review.js";
 
 const CORNER_NAMES = ["near-left", "near-right", "far-right", "far-left"];
 const RING_M = 0.6;                 // ring radius on the sand, metres
@@ -54,6 +59,9 @@ let SPORT = GAME_SPORTS.volleyball;
 const racket = () => SPORT.kind === "racket";
 let tracker = createTracker({ court:SPORT.court, maxPlayers:SPORT.maxPlayers });
 const rally = createRallyLog();
+const review = createReview();
+let reviewing = null;               // { kind, list, i } while the coach reviews; analysis pauses
+let landings = [], landSeen = 0;    // { c:[x, y] court metres, team } where rallies ended
 const els = {};
 const ID = id => document.getElementById(id);
 
@@ -91,6 +99,7 @@ async function startSource(file){
     els.gameEmpty.style.display = "none";
     [els.stopCam, els.calibrate, els.resetStats].forEach(b => b.disabled = false);
     running = true; H = Hinv = null; tracker.reset(); resetGame();
+    review.reset(); reviewing = null; els.rvStart.textContent = "Review";   // a new clip: new touches to review
     ball = createBallTracker({ scale:v.videoHeight });
     liveBadge();
     setCue("info", "Tracking players and the ball. Tap Calibrate court any time to add court stats: teams, distance, speed and the heatmap.");
@@ -104,7 +113,7 @@ async function startSource(file){
   }
 }
 function stopSource(){
-  running = false; taps = null;
+  running = false; taps = null; reviewing = null;
   if(rafId) cancelAnimationFrame(rafId);
   if(stream){ stream.getTracks().forEach(t => t.stop()); stream = null; }
   const v = els.gameVideo;
@@ -120,6 +129,7 @@ function stopSource(){
 }
 function resetGame(){
   ball.reset(); rally.reset(); rallyId = 0; flow = []; flashes = []; labels = []; clipT0 = 0; lastCT = 0;
+  landings = []; landSeen = 0;
   camMoving = false; movingRun = stillRun = 0; warnedMoving = false; rings.clear();
 }
 // Time for speeds and rallies. A clip uses its own time, so a slow device that
@@ -160,6 +170,7 @@ function loop(){
     ctx.clearRect(0, 0, c.width, c.height);
     const s = c.width / (c.clientWidth || c.width);   // sizes below are in on-screen CSS px
     if(taps) drawTaps(ctx, s);
+    else if(reviewing) drawReview(ctx, v, s);
     else {
       const now = performance.now(), t = gameTime(v, now);
       smallCtx.drawImage(v, 0, 0, small.width, small.height);
@@ -189,6 +200,11 @@ function loop(){
         .filter(cb => !modelBalls.some(m => Math.hypot(m.x - cb.x, m.y - cb.y) < 0.03 * v.videoHeight));
       prevPix2 = prevPix; prevPix = pix;
       const b = ball.update(camMoving ? [] : modelBalls.concat(colourBalls), t);   // a panning camera moves the ball in the image too
+      const log = ball.state.log;                   // landing chart: where finished rallies' balls were last seen
+      for(; landSeen < log.length; landSeen++){
+        const e = log[landSeen];
+        if(e.last && H && !camMoving){ const c = project(H, e.last.x, e.last.y); if(onCourt(c, 3, SPORT.court)) landings.push({ c, team: rally.last ? rally.last.team : "?" }); }
+      }
 
       const seen = players.filter(p => p.visible).map(p => ({ p, det:nearest(people, p.pos) })).filter(x => x.det);
       for(const { p, det:{ box } } of seen){        // jumps: feet leaving the ground in the image (needs a still camera)
@@ -277,6 +293,13 @@ function onTouch(v, seen, at, t){
     fault = touchFault(rally, team, p.slot);        // checked before this touch joins the rally
   }
   rally.add({ team, type:shot.type, t, slot:p.slot, fault });
+  // review log (clips only: review needs to seek). A looping clip passes the
+  // same moment again: skip a touch already logged at that clip time.
+  const ct = at.t - clipT0;
+  if(clipUrl && ct >= 0 && !review.events.some(e => Math.abs(e.t - ct) < 0.3)){
+    const b = det.box;
+    review.add({ t:ct, rally:id, slot:p.slot, team, type:shot.type, box:{ originX:b.originX, originY:b.originY, width:b.width, height:b.height } });
+  }
   p.touches++;
   p.shots = p.shots || {}; p.shots[shot.type] = (p.shots[shot.type] || 0) + 1;
   const cur = flow[flow.length - 1]; if(cur){ cur[team]++; cur.shots.push(shot.type); if(fault) cur.fault = true; }
@@ -434,6 +457,7 @@ function renderPanel(players){
     <span class="micro">Ball: ${ballDetector ? "trained model" : "colour + motion finder and generic detector"}${poseImg ? " · shots graded with pose" : ""}</span>`;
   drawMap(players);
   drawFlow();
+  if(!reviewing) renderReview();
 }
 const escapeHtml = s => s.replace(/[&<>"']/g, ch => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[ch]));
 function fitCanvas(c, aspect){
@@ -476,6 +500,12 @@ function drawMap(players){
   ctx.strokeRect(...m(0, CH), CW * k, CH * k);
   ctx.beginPath(); for(const [x1, y1, x2, y2] of lines){ ctx.moveTo(...m(x1, y1)); ctx.lineTo(...m(x2, y2)); } ctx.stroke();   // sport lines
   ctx.setLineDash([4 * dpr, 4 * dpr]); ctx.beginPath(); ctx.moveTo(...m(NET, 0)); ctx.lineTo(...m(NET, CH)); ctx.stroke(); ctx.setLineDash([]);
+  for(const L of landings){                         // where rallies ended: a ring in the last hitter's team colour
+    const [x, y] = m(Math.max(-1, Math.min(CW + 1, L.c[0])), Math.max(-1, Math.min(CH + 1, L.c[1])));
+    ctx.strokeStyle = TEAM_COLOUR[L.team] || "#fff"; ctx.lineWidth = 2 * dpr;
+    ctx.beginPath(); ctx.arc(x, y, 4 * dpr, 0, Math.PI * 2); ctx.stroke();
+  }
+  ctx.lineWidth = dpr;
   for(const p of players){
     const [x, y] = m(Math.max(0, Math.min(CW, p.pos[0])), Math.max(0, Math.min(CH, p.pos[1])));
     ctx.globalAlpha = p.visible ? 1 : 0.35;
@@ -537,6 +567,13 @@ function gameHTML(){
       <div class="game-rally" id="gameRally"></div>
       <p class="micro" id="gameFlowLabel">Rally length · touches per team (A up, B down)</p>
       <canvas class="game-flow" id="gameFlow"></canvas>
+      <div class="game-review">
+        <p class="micro">Review &amp; grade · coach</p>
+        <div class="rv-bar"><select id="rvKind"></select>
+          <button type="button" class="coach-btn small" id="rvStart" disabled>Review</button>
+          <button type="button" class="coach-btn small" id="rvCsv" disabled>Export CSV</button></div>
+        <div id="rvBody"><p class="micro">Load a clip and let it play: every touch is logged here for you to grade.</p></div>
+      </div>
       <div class="game-players" id="gamePlayers"><div class="empty-state">No players on the court yet.</div></div>
       <p class="coach-note" id="gameNote"></p>
     </div>
@@ -545,7 +582,7 @@ function gameHTML(){
 export function mountGame(container){
   container.innerHTML = gameHTML();
   container.classList.add("page");
-  ["gameStage","gameVideo","gameCanvas","gameBadge","gameBadgeText","gameEmpty","gameCue","startCam","gameFile","calibrate","resetStats","stopCam","gameNames","gameMap","gameRally","gameFlow","gamePlayers","gameSport","gameFlowLabel","gameNote"].forEach(id => els[id] = ID(id));
+  ["gameStage","gameVideo","gameCanvas","gameBadge","gameBadgeText","gameEmpty","gameCue","startCam","gameFile","calibrate","resetStats","stopCam","gameNames","gameMap","gameRally","gameFlow","gamePlayers","gameSport","gameFlowLabel","gameNote","rvKind","rvStart","rvCsv","rvBody"].forEach(id => els[id] = ID(id));
   running = false; H = Hinv = null; taps = null; names = [];
   let saved = null; try{ saved = localStorage.getItem(SPORT_KEY); }catch(e){}   // remember the last sport (convenience)
   setSport(saved || "volleyball");
@@ -565,6 +602,11 @@ export function mountGame(container){
   els.stopCam.addEventListener("click", stopSource);
   els.gameCanvas.addEventListener("click", onTap);
   els.gameNames.addEventListener("input", () => { names = els.gameNames.value.split(",").map(n => n.trim()); renderPanel(tracker.players); });
+  els.rvStart.addEventListener("click", () => reviewing ? stopReview() : startReview());
+  els.rvCsv.addEventListener("click", exportReview);
+  els.rvKind.addEventListener("change", () => { if(reviewing) startReview(); else renderReview(); });
+  els.rvBody.addEventListener("click", onReviewClick);
+  document.addEventListener("keydown", onReviewKey);
   drawMap([]); drawFlow();
 }
 // Switch sport: new court, players and rules. Tracking starts fresh.
@@ -573,6 +615,11 @@ function setSport(id){
   els.gameSport.value = SPORT.id;
   tracker = createTracker({ court:SPORT.court, maxPlayers:SPORT.maxPlayers });
   H = Hinv = null; taps = null; resetGame();          // the old calibration was for another court
+  review.reset(); reviewing = null;
+  els.rvKind.innerHTML = (racket()
+    ? [["serve", "Serves"], ["forehand", "Forehands"], ["backhand", "Backhands"], ["volley", "Volleys"], ["overhead", "Overheads"], ["all", "All touches"]]
+    : [["pass", "Serve receive (passes)"], ["set", "Sets"], ["attack", "Attacks"], ["serve", "Serves"], ["all", "All touches"]])
+    .map(([k, l]) => `<option value="${k}">${l}</option>`).join("");
   if(running && clipUrl) els.gameVideo.play();
   els.gameFlowLabel.textContent = racket() ? "Rally length · hits per team (A up, B down)" : "Rally length · touches per team (A up, B down)";
   els.gameNote.textContent = "Court stats need a calibrated, still camera. Teams: the players who start on the left half of the court map are team A. "
@@ -581,4 +628,99 @@ function setSport(id){
       : "Shot names come from the rally order (serve, then 1-2-3 per team) and, when the player is clear enough, their arm position. Touch-rule flags (4th touch, double contact) are possible faults for review, not calls. Jump height is estimated from air time.");
   renderPanel(tracker.players);
 }
-export function unmountGame(){ stopSource(); }
+export function unmountGame(){ reviewing = null; document.removeEventListener("keydown", onReviewKey); stopSource(); }
+
+// ---- Review & grade ------------------------------------------------------------
+const KIND_WORD = { pass:"pass", set:"set", attack:"attack", serve:"serve", all:"touch", forehand:"forehand",
+  backhand:"backhand", volley:"volley", overhead:"overhead" };
+const SEG_BEFORE = 2, SEG_AFTER = 1.5;           // the clip loops this window around the touch
+function startReview(){
+  const kind = els.rvKind.value, list = review.list(kind);
+  if(!clipUrl || !list.length){ setCue("info", "No touches of that kind yet. Let the clip play first."); return; }
+  reviewing = { kind, list, i: Math.max(0, list.findIndex(e => e.grade == null)) };
+  els.rvStart.textContent = "Back to tracking";
+  setCue("info", "Reviewing: the clip loops around each touch. Tap a grade (or press 0–3), and who won the rally. ← → to move.");
+  goToTouch();
+}
+function stopReview(){
+  reviewing = null; els.rvStart.textContent = "Review";
+  setCue("info", "Back to tracking. Touches keep being logged.");
+  renderReview();
+}
+function goToTouch(){
+  const e = reviewing.list[reviewing.i], v = els.gameVideo;
+  v.currentTime = Math.max(0, e.t - SEG_BEFORE); v.play().catch(() => {});
+  renderReview();
+}
+function drawReview(ctx, v, s){
+  const e = reviewing.list[reviewing.i];
+  if(v.currentTime > e.t + SEG_AFTER || v.currentTime < e.t - SEG_BEFORE - 0.5) v.currentTime = Math.max(0, e.t - SEG_BEFORE);
+  const b = e.box, col = TEAM_COLOUR[e.team] || "#c6ff4f", x = b.originX + b.width / 2, y = b.originY + b.height;
+  const near = Math.abs(v.currentTime - e.t) < 0.4;   // the moment of the touch: brighter
+  ctx.save(); ctx.strokeStyle = col; ctx.shadowColor = col; ctx.shadowBlur = (near ? 18 : 8) * s; ctx.lineWidth = (near ? 4 : 2.5) * s;
+  ctx.beginPath(); ctx.ellipse(x, y, 0.4 * b.height, 0.12 * b.height, 0, 0, Math.PI * 2); ctx.stroke();
+  const label = `${nameOf({ slot:e.slot })}${e.team !== "?" ? ` · Team ${e.team}` : ""}`;
+  ctx.font = `700 ${14 * s}px Inter, system-ui, sans-serif`; const w = ctx.measureText(label).width + 18 * s;
+  ctx.shadowBlur = 0; ctx.fillStyle = "rgba(10,10,10,.82)"; ctx.fillRect(x - w / 2, b.originY - 34 * s, w, 24 * s);
+  ctx.fillStyle = col; ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.fillText(label, x, b.originY - 22 * s);
+  ctx.restore();
+}
+const pct = v => v == null ? "—" : `${Math.round(v * 100)}%`;
+function renderReview(){
+  const kind = els.rvKind.value, list = review.list(kind), nm = slot => nameOf({ slot });
+  els.rvStart.disabled = !clipUrl || (!list.length && !reviewing);
+  els.rvCsv.disabled = !review.events.some(e => e.grade != null) && !review.winners.size;
+  if(!list.length && !reviewing){
+    els.rvBody.innerHTML = `<p class="micro">${clipUrl ? `${review.events.length} touches logged · none of this kind yet.` : "Review works on a loaded clip (it needs to jump back in time)."}</p>`;
+    return;
+  }
+  const r = ranking(list, nm), help = GRADE_HELP[kind] || GRADE_HELP.any;
+  let head = "";
+  if(reviewing){
+    const e = reviewing.list[reviewing.i], w = review.winner(e.rally);
+    head = `<div class="rv-now"><b>Rate this ${KIND_WORD[kind]}</b><span>${reviewing.i + 1} / ${reviewing.list.length} · ${escapeHtml(nm(e.slot))} · ${(racket() ? RACKET_LABEL : SHOT_LABEL)[e.type] || e.type} · ${e.t.toFixed(1)} s</span></div>
+      <div class="rv-grades">${help.map((h, g) => `<button type="button" data-grade="${g}" class="${e.grade === g ? "on" : ""}" title="${escapeHtml(h)}"><b>${g}</b><span>${escapeHtml(h)}</span></button>`).join("")}</div>
+      <div class="rv-win">Point won by <button type="button" data-win="A" class="${w === "A" ? "on" : ""}">Team A</button><button type="button" data-win="B" class="${w === "B" ? "on" : ""}">Team B</button>
+        <span class="rv-nav"><button type="button" data-nav="-1">◀</button><button type="button" data-nav="1">▶</button></span></div>`;
+  }
+  const rows = r.rows.map(x => `<tr${reviewing && x.slot === reviewing.list[reviewing.i].slot ? ' class="me"' : ""}><td>${x.rank ?? "—"}</td><td>${escapeHtml(x.name)}</td><td>${x.team}</td>
+    <td>${x.grades.map(g => `<i class="g${g}">${g}</i>`).join("") || "—"}</td><td>${x.avg == null ? "—" : x.avg.toFixed(2)}</td></tr>`).join("");
+  let sr = "";
+  if(kind === "pass"){                               // 2v2 serve receive: targeting + side-out
+    sr = serveReceive(review.events, review.winners, nm).map(T => `<p class="rv-sr"><b>Team ${T.team}</b> received ${T.received} · side-out ${pct(T.sideOut)}${T.decided < T.received ? ` (${T.decided} with a result)` : ""}<br>${
+      T.players.map(P => `${escapeHtml(P.name)}: served at ${pct(P.share)} · side-out ${pct(P.sideOut)}`).join(" · ")}</p>`).join("");
+  }
+  els.rvBody.innerHTML = `${head}
+    <p class="rv-avg">Average <b>${r.teamAvg == null ? "—" : r.teamAvg.toFixed(2)}</b> <span class="micro">${r.graded} of ${r.total} graded</span></p>
+    <table class="rv-table"><thead><tr><th>Rank</th><th>Player</th><th>Team</th><th>Grades</th><th>Avg</th></tr></thead><tbody>${rows}</tbody></table>${sr}`;
+}
+function onReviewClick(ev){
+  if(!reviewing) return;
+  const btn = ev.target.closest("button"); if(!btn) return;
+  const e = reviewing.list[reviewing.i];
+  if(btn.dataset.grade != null){ setGrade(+btn.dataset.grade); return; }
+  if(btn.dataset.win){ review.setWinner(e.rally, review.winner(e.rally) === btn.dataset.win ? null : btn.dataset.win); renderReview(); return; }
+  if(btn.dataset.nav) step(+btn.dataset.nav);
+}
+function setGrade(g){
+  const e = reviewing.list[reviewing.i];
+  review.grade(e.id, g); renderReview();
+  if(reviewing.i < reviewing.list.length - 1) setTimeout(() => { if(reviewing) step(1); }, 450);   // on to the next touch
+}
+function step(d){
+  const i = reviewing.i + d;
+  if(i < 0 || i >= reviewing.list.length) return;
+  reviewing.i = i; goToTouch();
+}
+function onReviewKey(ev){
+  if(!reviewing || /input|select|textarea/i.test(ev.target.tagName)) return;
+  if(/^[0-3]$/.test(ev.key)){ setGrade(+ev.key); ev.preventDefault(); }
+  else if(ev.key === "ArrowRight"){ step(1); ev.preventDefault(); }
+  else if(ev.key === "ArrowLeft"){ step(-1); ev.preventDefault(); }
+}
+function exportReview(){
+  const kind = els.rvKind.value, csv = toCsv(review.list(kind), slot => nameOf({ slot }), kind, review.winners);
+  const url = URL.createObjectURL(new Blob([csv], { type:"text/csv" })), a = document.createElement("a");
+  a.href = url; a.download = `formcoach-review-${kind}-${new Date().toISOString().slice(0, 10)}.csv`;
+  document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
