@@ -205,7 +205,8 @@ export function createBallTracker({ scale = 720 } = {}){        // scale = frame
 
   function endRally(){
     if(rallyStart != null && lastSeen - rallyStart >= MIN_RALLY_S){
-      rallies++; log.push({ id:rallyId, start:rallyStart, end:lastSeen, touches });
+      const last = pts[pts.length - 1];              // where the ball was last seen: the landing spot
+      rallies++; log.push({ id:rallyId, start:rallyStart, end:lastSeen, touches, last: last ? { x:last.x, y:last.y } : null });
     }
     rallyStart = null; touches = 0; pts = [];
   }

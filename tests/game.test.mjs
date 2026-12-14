@@ -249,3 +249,12 @@ console.log("game analytics: tennis / padel checks passed");
   assert.equal(bt.state.rallies, 1, "the rally before the still part counts");
 }
 console.log("game analytics: still-ending rally check passed");
+// 18. A finished rally remembers where the ball was last seen (the landing spot).
+{
+  const bt = createBallTracker({ scale:720 });
+  for(let f = 0; f < 45; f++){ const t = f / 30; bt.update([{ x:200 + 200 * t, y:300 + 100 * t, score:0.8 }], t); }
+  for(let f = 45; f < 120; f++) bt.update([], f / 30);
+  const L = bt.state.log[0].last;
+  assert.ok(Math.abs(L.x - (200 + 200 * 44 / 30)) < 1 && Math.abs(L.y - (300 + 100 * 44 / 30)) < 1, JSON.stringify(L));
+}
+console.log("game analytics: landing-spot check passed");

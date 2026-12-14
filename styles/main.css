@@ -590,3 +590,29 @@ body.coach-fs .topbar{display:none}
 .rn-loss td{color:var(--muted)}.rn-loss b{color:var(--accent)}
 .rn-notes{list-style:none;margin:10px 0 0;padding:0;display:grid;gap:6px;font-size:.86rem;line-height:1.45}
 .rn-notes .ok{color:var(--good)}.rn-notes .bad{color:var(--warn)}
+
+/* ===== Game — review & grade (coach) ===== */
+.game-review{border-top:1px solid var(--line);margin-top:4px;padding-top:12px}
+.rv-bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:6px 0 10px}
+.rv-bar select{flex:1 1 160px;width:auto;font:500 .86rem var(--sans);padding:9px}
+.rv-now{display:flex;flex-direction:column;gap:2px;margin-bottom:8px}
+.rv-now b{font-family:var(--display);font-weight:400;font-size:1.5rem;text-transform:uppercase;letter-spacing:.01em}
+.rv-now span{font:600 .72rem var(--mono);color:var(--muted)}
+.rv-grades{display:grid;grid-template-columns:repeat(4,1fr);gap:6px}
+.rv-grades button{appearance:none;border:1px solid var(--line-strong);background:var(--panel-2);color:var(--ink);border-radius:10px;padding:8px 4px;cursor:pointer;display:grid;gap:2px;text-align:center}
+.rv-grades button b{font:800 1.4rem var(--sans)}
+.rv-grades button span{font:500 .62rem var(--sans);color:var(--muted);line-height:1.2}
+.rv-grades button.on{background:var(--accent);border-color:var(--accent);color:#0a0a0a}
+.rv-grades button.on span{color:#0a0a0a}
+.rv-win{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:10px 0;font:600 .78rem var(--sans);color:var(--muted)}
+.rv-win button{appearance:none;border:1px solid var(--line-strong);background:var(--panel-2);color:var(--ink);border-radius:8px;padding:6px 10px;cursor:pointer;font:600 .78rem var(--sans)}
+.rv-win button.on{background:var(--good);border-color:var(--good);color:#0a0a0a}
+.rv-nav{margin-left:auto;display:flex;gap:6px}
+.rv-avg{margin:6px 0;font-size:.9rem}.rv-avg b{font-family:var(--display);font-weight:400;font-size:1.4rem;color:var(--good)}
+.rv-table{width:100%;border-collapse:collapse;font:500 .82rem var(--sans)}
+.rv-table th{font:600 .6rem var(--mono);letter-spacing:.06em;text-transform:uppercase;color:var(--muted);text-align:left;padding:5px 6px;border-bottom:1px solid var(--line)}
+.rv-table td{padding:6px;border-bottom:1px solid var(--line)}
+.rv-table tr.me td{background:rgba(255,92,0,.1)}
+.rv-table i{display:inline-block;min-width:20px;text-align:center;font:700 .74rem var(--sans);font-style:normal;border-radius:4px;margin-right:3px;padding:1px 4px;color:#0a0a0a}
+.rv-table i.g0{background:#ff5a5a}.rv-table i.g1{background:#ff9a4f}.rv-table i.g2{background:#f5c14f}.rv-table i.g3{background:#c6ff4f}
+.rv-sr{font-size:.8rem;line-height:1.5;color:#d5d5d0;margin:8px 0 0}
