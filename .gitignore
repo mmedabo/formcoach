@@ -10,6 +10,7 @@ ball_arc.png
 rallies.png
 frames/
 *.pt
+synth_out/
 
 # OS
 .DS_Store

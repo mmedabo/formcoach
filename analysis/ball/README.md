@@ -11,6 +11,9 @@ on our own beach footage. No hand labelling.
 | 4. Train + export `ball.tflite` | `train_ball_model.py` (MediaPipe Model Maker) | Apache-2.0 | GPU recommended |
 | 5. Ship | copy to `models/ball.tflite`, set `"ball": "ball.tflite"` in `models/models.json` | — | — |
 
+To add exact-labelled synthetic frames without footage or a GPU, see
+[synth/](synth/README.md). Mix them with real frames; do not train on them alone.
+
 The app does not ship DART or SAM 3. Only the trained `ball.tflite` ships.
 Read the SAM License before you use DART; keep a copy with the dataset.
 
