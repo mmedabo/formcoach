@@ -7,6 +7,7 @@
 // ============================================================================
 
 import { initNodeCanvas } from "../nodeCanvas.js";
+import { keepAwake } from "../wake.js";
 import { computeHomography, applyH, drawCourt } from "../court/mapping.js";
 import { angleAt, dist, jointAngleOf, torsoLen, legLen, shoulderWidth, createSmoother,
   compareToReference, DEFAULT_REFERENCE, referenceFrom } from "./form.js";
@@ -401,7 +402,7 @@ async function startCamera(){
     draw = new DrawingUtils(els.coachCanvas.getContext("2d"));
     els.stageEmpty.style.display = "none";
     els.stopCam.disabled = false; els.flipCam.disabled = false; els.resetReps.disabled = false; els.saveSession.disabled = false; els.heatToggle.disabled = false; els.expandCam.disabled = false; els.calibrate.disabled = false; els.recClip.disabled = false;
-    running = true; sessionStart = Date.now(); targetLast = null; players = []; updateMiniVis();
+    running = true; keepAwake(true); sessionStart = Date.now(); targetLast = null; players = []; updateMiniVis();
     badge("Live", true); selectExercise(current); loop();
   }catch(err){
     console.error("Camera/model error", err);
@@ -413,7 +414,7 @@ async function startCamera(){
 }
 function stopCamera(){
   stopRec();
-  running = false; trail = []; ghost = null; heatGrid.fill(0); heatMax = 0; trailColor = TRAIL_NEUTRAL;
+  running = false; keepAwake(false); trail = []; ghost = null; heatGrid.fill(0); heatMax = 0; trailColor = TRAIL_NEUTRAL;
   if(rafId) cancelAnimationFrame(rafId);
   if(stream){ stream.getTracks().forEach(t=>t.stop()); stream = null; }
   if(els.coachVideo){

@@ -616,3 +616,11 @@ body.coach-fs .topbar{display:none}
 .rv-table i{display:inline-block;min-width:20px;text-align:center;font:700 .74rem var(--sans);font-style:normal;border-radius:4px;margin-right:3px;padding:1px 4px;color:#0a0a0a}
 .rv-table i.g0{background:#ff5a5a}.rv-table i.g1{background:#ff9a4f}.rv-table i.g2{background:#f5c14f}.rv-table i.g3{background:#c6ff4f}
 .rv-sr{font-size:.8rem;line-height:1.5;color:#d5d5d0;margin:8px 0 0}
+
+/* review on a phone: the video scrolls to just under the top bar, grade buttons follow it */
+.game-stage{scroll-margin-top:118px}
+/* Results: past reports, saved on the device */
+.past{margin-top:14px}
+.past-row{display:grid;grid-template-columns:44px 1fr;gap:10px;align-items:center;padding:9px 0;border-top:1px solid var(--line);font-size:.86rem}
+.past-row b{font-family:var(--display);font-size:1.5rem;color:var(--accent);text-align:center}
+.past-row i{font-style:normal;color:var(--muted);font-size:.78rem}

@@ -31,6 +31,8 @@ import { classifyTouch, armShape, createRallyLog, touchFault, SHOTS, SHOT_LABEL,
   classifyRacketHit, strokeSide, racketFault, RACKET_SHOTS, RACKET_LABEL } from "./shots.js";
 import { GAME_SPORTS, gameSport } from "./sports.js";
 import { createReview, ranking, serveReceive, toCsv, GRADE_HELP } from "./review.js";
+import { saveRecord } from "../store.js";
+import { keepAwake } from "../wake.js";
 
 const CORNER_NAMES = ["near-left", "near-right", "far-right", "far-left"];
 const RING_M = 0.6;                 // ring radius on the sand, metres
@@ -62,6 +64,12 @@ const rally = createRallyLog();
 const review = createReview();
 let reviewing = null;               // { kind, list, i } while the coach reviews; analysis pauses
 let landings = [], landSeen = 0;    // { c:[x, y] court metres, team } where rallies ended
+// finished: the clip ended, or the live game was stopped and its recording is
+// loaded. Tracking is over (the stats are final); only review runs.
+let finished = false, gameId = null, lastSave = 0, resumeAt = null;
+// A live game is recorded so that the coach can review its touches after Stop.
+const REC_MAX_S = 600, REC_BPS = 1500000;   // 10 minutes at 1.5 Mbit/s is about 110 MB in memory
+let rec = null, recChunks = [], recMime = "", recT0 = 0, recTimer = null;
 const els = {};
 const ID = id => document.getElementById(id);
 
@@ -82,7 +90,7 @@ async function startSource(file){
     const v = els.gameVideo;
     if(file){
       clipUrl = URL.createObjectURL(file);
-      v.src = clipUrl; v.loop = true;
+      v.src = clipUrl; v.loop = false;            // one pass: a looping clip would count its stats again
     } else {
       badge("Requesting camera…", false);
       stream = await navigator.mediaDevices.getUserMedia({ video:{ facingMode:"environment", width:{ideal:1920}, height:{ideal:1080} }, audio:false });
@@ -98,11 +106,14 @@ async function startSource(file){
     crop = document.createElement("canvas"); cropCtx = crop.getContext("2d");
     els.gameEmpty.style.display = "none";
     [els.stopCam, els.calibrate, els.resetStats].forEach(b => b.disabled = false);
-    running = true; H = Hinv = null; tracker.reset(); resetGame();
-    review.reset(); reviewing = null; els.rvStart.textContent = "Review";   // a new clip: new touches to review
+    running = true; finished = false; gameId = "g" + Date.now(); lastSave = performance.now(); keepAwake(true);
+    H = Hinv = null; tracker.reset(); resetGame();
+    if(stream) startRec();
+    review.reset(); endReviewUi();   // a new clip: new touches to review
     ball = createBallTracker({ scale:v.videoHeight });
     liveBadge();
-    setCue("info", "Tracking players and the ball. Tap Calibrate court any time to add court stats: teams, distance, speed and the heatmap.");
+    setCue("info", "Tracking players and the ball. Tap Calibrate court any time to add court stats: teams, distance, speed and the heatmap."
+      + (rec ? " The game is recorded on this device: tap Stop, then Review, to grade the touches." : ""));
     loop();
   }catch(err){
     console.error("Game source error", err);
@@ -112,8 +123,63 @@ async function startSource(file){
     stopSource();
   }
 }
+// ---- Live recording, for review after the game --------------------------------
+function startRec(){
+  recMime = ["video/mp4", "video/webm;codecs=vp9", "video/webm;codecs=vp8", "video/webm"]
+    .find(m => window.MediaRecorder && MediaRecorder.isTypeSupported(m)) || "";
+  recChunks = [];
+  if(!recMime) return;
+  try{
+    rec = new MediaRecorder(stream, { mimeType: recMime, videoBitsPerSecond: REC_BPS });
+    rec.ondataavailable = e => { if(e.data && e.data.size) recChunks.push(e.data); };
+    rec.onstart = () => { recT0 = performance.now() / 1000; };   // touch times are counted from here
+    rec.start(1000);
+    recTimer = setTimeout(() => { endRec(); setCue("info", `The recording stopped at its ${REC_MAX_S / 60}-minute limit. Tracking goes on, but later touches cannot be reviewed.`); }, REC_MAX_S * 1000);
+  }catch(e){ console.warn("recording unavailable", e); rec = null; }
+}
+function endRec(done){                             // done() runs when the last chunk is in
+  clearTimeout(recTimer); recTimer = null;
+  const r = rec; rec = null;
+  if(r && r.state !== "inactive"){ r.onstop = () => done && done(); r.stop(); } else if(done) done();
+}
+// Stop a live game: load its recording as the clip, so Review can jump to each touch.
+function stopLive(){
+  if(!stream || !recChunks.length || !review.events.length){ stopSource(); return; }
+  saveGame();
+  endRec(() => {
+    const v = els.gameVideo;
+    if(!v || !v.isConnected || !recChunks.length) return;
+    stream.getTracks().forEach(t => t.stop()); stream = null; v.srcObject = null;
+    clipUrl = URL.createObjectURL(new Blob(recChunks, { type: recMime })); recChunks = [];
+    v.loop = false; v.src = clipUrl;
+    v.addEventListener("loadedmetadata", () => {     // a fresh recording can report no length until it is scanned once
+      if(v.duration === Infinity){ v.currentTime = 1e9; v.addEventListener("timeupdate", () => { v.currentTime = 0; }, { once:true }); }
+    }, { once:true });
+    finished = true; taps = null;
+    [els.calibrate, els.resetStats].forEach(b => b.disabled = true);
+    badge("Recorded · review", false);
+    setCue("good", "Game stopped and saved. The recording is loaded: tap Review to grade the touches. Tap Stop again to close it.");
+    renderReview();
+  });
+}
+// Save this game (stats, grades, point winners) on this device. Saved again as it changes.
+function saveGame(){
+  const ps = tracker.players, bs = ball.state, nm = slot => nameOf({ slot });
+  const touches = ps.reduce((n, p) => n + p.touches, 0), graded = review.events.filter(e => e.grade != null).length;
+  const rallies = bs.rallies + (bs.active ? 1 : 0);
+  if(!gameId || (!touches && !graded && !rallies)) return;
+  const r1 = v => +v.toFixed(1);
+  saveRecord("games", { id: gameId, sport: SPORT.name, source: clipUrl && !recMime ? "clip" : "camera", rallies, touches, graded,
+    players: ps.map(p => ({ name: nameOf(p), team: p.team || null, touches: p.touches, shots: p.shots || {}, jumps: p.jumps || 0,
+      maxJumpCm: p.maxJumpCm || null, moveM: r1(p.dist), maxKmh: r1(p.maxSpeed * 3.6) })),
+    ranking: ranking(review.list("all"), nm).rows.map(x => ({ name: x.name, team: x.team, grades: x.grades, avg: x.avg })),
+    serveReceive: racket() ? [] : serveReceive(review.events, review.winners, nm),
+    points: [...review.winners.values()].reduce((o, w) => { o[w]++; return o; }, { A:0, B:0 }) });
+}
 function stopSource(){
-  running = false; taps = null; reviewing = null;
+  if(running) saveGame();
+  endRec(); recChunks = []; recMime = ""; finished = false; keepAwake(false);
+  running = false; taps = null; endReviewUi();
   if(rafId) cancelAnimationFrame(rafId);
   if(stream){ stream.getTracks().forEach(t => t.stop()); stream = null; }
   const v = els.gameVideo;
@@ -171,6 +237,7 @@ function loop(){
     const s = c.width / (c.clientWidth || c.width);   // sizes below are in on-screen CSS px
     if(taps) drawTaps(ctx, s);
     else if(reviewing) drawReview(ctx, v, s);
+    else if(finished){ /* stats are final: nothing to track */ }
     else {
       const now = performance.now(), t = gameTime(v, now);
       smallCtx.drawImage(v, 0, 0, small.width, small.height);
@@ -219,6 +286,7 @@ function loop(){
       for(const { p, det } of seen) drawTag(ctx, p, det.head, t, s);
       drawBall(ctx, b.ball, t, s);
       if(now - lastPanel > 250){ lastPanel = now; renderPanel(players); }   // panel refresh: wall clock
+      if(now - lastSave > 10000){ lastSave = now; saveGame(); }             // a closed tab loses 10 s at most
     }
   }
   rafId = requestAnimationFrame(loop);
@@ -295,8 +363,9 @@ function onTouch(v, seen, at, t){
   rally.add({ team, type:shot.type, t, slot:p.slot, fault });
   // review log (clips only: review needs to seek). A looping clip passes the
   // same moment again: skip a touch already logged at that clip time.
-  const ct = at.t - clipT0;
-  if(clipUrl && ct >= 0 && !review.events.some(e => Math.abs(e.t - ct) < 0.3)){
+  // A live game: the time in its recording.
+  const ct = clipUrl ? at.t - clipT0 : rec ? at.t - recT0 : -1;
+  if(ct >= 0 && !review.events.some(e => Math.abs(e.t - ct) < 0.3)){
     const b = det.box;
     review.add({ t:ct, rally:id, slot:p.slot, team, type:shot.type, box:{ originX:b.originX, originY:b.originY, width:b.width, height:b.height } });
   }
@@ -548,6 +617,13 @@ function gameHTML(){
         <div class="stage-empty" id="gameEmpty"><b>Set up the camera</b>Put the phone on a tripod at the sideline, high enough to see the full court. Then start the camera or load a clip.</div>
       </div>
       <div class="form-cue info" id="gameCue" style="margin-top:14px">Start the camera or load a clip to begin.</div>
+      <div class="game-review">
+        <p class="micro">Review &amp; grade · coach</p>
+        <div class="rv-bar"><select id="rvKind"></select>
+          <button type="button" class="coach-btn small" id="rvStart" disabled>Review</button>
+          <button type="button" class="coach-btn small" id="rvCsv" disabled>Export CSV</button></div>
+        <div id="rvBody"><p class="micro">Every touch is logged here for you to grade: load a clip, or stop a live game.</p></div>
+      </div>
       <label class="game-names">Sport
         <select id="gameSport">${Object.values(GAME_SPORTS).map(sp => `<option value="${sp.id}">${sp.name}</option>`).join("")}</select></label>
       <div class="coach-controls">
@@ -567,13 +643,6 @@ function gameHTML(){
       <div class="game-rally" id="gameRally"></div>
       <p class="micro" id="gameFlowLabel">Rally length · touches per team (A up, B down)</p>
       <canvas class="game-flow" id="gameFlow"></canvas>
-      <div class="game-review">
-        <p class="micro">Review &amp; grade · coach</p>
-        <div class="rv-bar"><select id="rvKind"></select>
-          <button type="button" class="coach-btn small" id="rvStart" disabled>Review</button>
-          <button type="button" class="coach-btn small" id="rvCsv" disabled>Export CSV</button></div>
-        <div id="rvBody"><p class="micro">Load a clip and let it play: every touch is logged here for you to grade.</p></div>
-      </div>
       <div class="game-players" id="gamePlayers"><div class="empty-state">No players on the court yet.</div></div>
       <p class="coach-note" id="gameNote"></p>
     </div>
@@ -595,11 +664,13 @@ export function mountGame(container){
   els.gameFile.addEventListener("change", () => { const f = els.gameFile.files[0]; els.gameFile.value = ""; if(f) startSource(f); });
   els.calibrate.addEventListener("click", startCalibration);
   els.resetStats.addEventListener("click", () => {
+    saveGame(); gameId = "g" + Date.now();          // the stats so far stay saved as their own game
     tracker.resetStats(); resetGame();
     tracker.players.forEach(p => { p.shots = {}; p.form = []; p.lastFix = null; p.jumps = 0; p.maxJumpCm = 0; if(p.jd) p.jd.reset(); });
     renderPanel(tracker.players);
   });
-  els.stopCam.addEventListener("click", stopSource);
+  els.stopCam.addEventListener("click", () => finished || !stream ? stopSource() : stopLive());
+  els.gameVideo.addEventListener("ended", onClipEnd);
   els.gameCanvas.addEventListener("click", onTap);
   els.gameNames.addEventListener("input", () => { names = els.gameNames.value.split(",").map(n => n.trim()); renderPanel(tracker.players); });
   els.rvStart.addEventListener("click", () => reviewing ? stopReview() : startReview());
@@ -611,11 +682,12 @@ export function mountGame(container){
 }
 // Switch sport: new court, players and rules. Tracking starts fresh.
 function setSport(id){
+  if(running){ saveGame(); gameId = "g" + Date.now(); }
   SPORT = gameSport(id);
   els.gameSport.value = SPORT.id;
   tracker = createTracker({ court:SPORT.court, maxPlayers:SPORT.maxPlayers });
   H = Hinv = null; taps = null; resetGame();          // the old calibration was for another court
-  review.reset(); reviewing = null;
+  review.reset(); endReviewUi();
   els.rvKind.innerHTML = (racket()
     ? [["serve", "Serves"], ["forehand", "Forehands"], ["backhand", "Backhands"], ["volley", "Volleys"], ["overhead", "Overheads"], ["all", "All touches"]]
     : [["pass", "Serve receive (passes)"], ["set", "Sets"], ["attack", "Attacks"], ["serve", "Serves"], ["all", "All touches"]])
@@ -628,24 +700,37 @@ function setSport(id){
       : "Shot names come from the rally order (serve, then 1-2-3 per team) and, when the player is clear enough, their arm position. Touch-rule flags (4th touch, double contact) are possible faults for review, not calls. Jump height is estimated from air time.");
   renderPanel(tracker.players);
 }
-export function unmountGame(){ reviewing = null; document.removeEventListener("keydown", onReviewKey); stopSource(); }
+export function unmountGame(){ document.removeEventListener("keydown", onReviewKey); stopSource(); reviewing = null; }
 
 // ---- Review & grade ------------------------------------------------------------
 const KIND_WORD = { pass:"pass", set:"set", attack:"attack", serve:"serve", all:"touch", forehand:"forehand",
   backhand:"backhand", volley:"volley", overhead:"overhead" };
 const SEG_BEFORE = 2, SEG_AFTER = 1.5;           // the clip loops this window around the touch
+// The clip reached its end: one pass is done and the stats are final.
+function onClipEnd(){
+  if(!running || !clipUrl || reviewing || finished) return;
+  finished = true; taps = null; renderPanel(tracker.players); saveGame();
+  [els.calibrate, els.resetStats].forEach(b => b.disabled = true);   // tracking is over
+  badge("Clip finished", false);
+  setCue("good", "The clip finished and the game is saved. The stats are final. Tap Review to grade the touches, or load the clip again to track it again.");
+}
 function startReview(){
   const kind = els.rvKind.value, list = review.list(kind);
-  if(!clipUrl || !list.length){ setCue("info", "No touches of that kind yet. Let the clip play first."); return; }
+  if(!clipUrl || !list.length){ setCue("info", clipUrl ? "No touches of that kind yet. Let the clip play first." : "Tap Stop first: the recording of the live game then loads for review."); return; }
+  if(!reviewing) resumeAt = finished ? null : els.gameVideo.currentTime;   // tracking goes on from here later
   reviewing = { kind, list, i: Math.max(0, list.findIndex(e => e.grade == null)) };
-  els.rvStart.textContent = "Back to tracking";
-  setCue("info", "Reviewing: the clip loops around each touch. Tap a grade (or press 0–3), and who won the rally. ← → to move.");
+  els.rvStart.textContent = finished ? "Close review" : "Back to tracking";
+  els.gameCue.hidden = true;                       // room for the grade buttons under the video
   goToTouch();
+  if(window.matchMedia("(max-width:980px)").matches) els.gameStage.scrollIntoView({ block:"start", behavior:"smooth" });
 }
+function endReviewUi(){ reviewing = null; if(els.rvStart){ els.rvStart.textContent = "Review"; els.gameCue.hidden = false; } }
 function stopReview(){
-  reviewing = null; els.rvStart.textContent = "Review";
-  setCue("info", "Back to tracking. Touches keep being logged.");
-  renderReview();
+  endReviewUi();
+  const v = els.gameVideo;
+  if(finished){ v.pause(); setCue("info", "Review closed. The grades are saved. Tap Review to go on."); }
+  else { if(resumeAt != null) v.currentTime = resumeAt; v.play().catch(() => {}); setCue("info", "Back to tracking. Touches keep being logged."); }
+  saveGame(); renderReview();
 }
 function goToTouch(){
   const e = reviewing.list[reviewing.i], v = els.gameVideo;
@@ -654,7 +739,9 @@ function goToTouch(){
 }
 function drawReview(ctx, v, s){
   const e = reviewing.list[reviewing.i];
-  if(v.currentTime > e.t + SEG_AFTER || v.currentTime < e.t - SEG_BEFORE - 0.5) v.currentTime = Math.max(0, e.t - SEG_BEFORE);
+  if(v.ended || v.currentTime > e.t + SEG_AFTER || v.currentTime < e.t - SEG_BEFORE - 0.5){
+    v.currentTime = Math.max(0, e.t - SEG_BEFORE); if(v.paused) v.play().catch(() => {});
+  }
   const b = e.box, col = TEAM_COLOUR[e.team] || "#c6ff4f", x = b.originX + b.width / 2, y = b.originY + b.height;
   const near = Math.abs(v.currentTime - e.t) < 0.4;   // the moment of the touch: brighter
   ctx.save(); ctx.strokeStyle = col; ctx.shadowColor = col; ctx.shadowBlur = (near ? 18 : 8) * s; ctx.lineWidth = (near ? 4 : 2.5) * s;
@@ -671,11 +758,11 @@ function renderReview(){
   els.rvStart.disabled = !clipUrl || (!list.length && !reviewing);
   els.rvCsv.disabled = !review.events.some(e => e.grade != null) && !review.winners.size;
   if(!list.length && !reviewing){
-    els.rvBody.innerHTML = `<p class="micro">${clipUrl ? `${review.events.length} touches logged · none of this kind yet.` : "Review works on a loaded clip (it needs to jump back in time)."}</p>`;
+    els.rvBody.innerHTML = `<p class="micro">${clipUrl ? `${review.events.length} touches logged · none of this kind yet.` : stream ? `${review.events.length} touches logged. Tap Stop to review them on the recording.` : "Every touch is logged here for you to grade: load a clip, or stop a live game."}</p>`;
     return;
   }
   const r = ranking(list, nm), help = GRADE_HELP[kind] || GRADE_HELP.any;
-  let head = "";
+  let head = stream ? `<p class="micro">Tap Stop to review these touches on the recording.</p>` : "";
   if(reviewing){
     const e = reviewing.list[reviewing.i], w = review.winner(e.rally);
     head = `<div class="rv-now"><b>Rate this ${KIND_WORD[kind]}</b><span>${reviewing.i + 1} / ${reviewing.list.length} · ${escapeHtml(nm(e.slot))} · ${(racket() ? RACKET_LABEL : SHOT_LABEL)[e.type] || e.type} · ${e.t.toFixed(1)} s</span></div>
@@ -699,12 +786,12 @@ function onReviewClick(ev){
   const btn = ev.target.closest("button"); if(!btn) return;
   const e = reviewing.list[reviewing.i];
   if(btn.dataset.grade != null){ setGrade(+btn.dataset.grade); return; }
-  if(btn.dataset.win){ review.setWinner(e.rally, review.winner(e.rally) === btn.dataset.win ? null : btn.dataset.win); renderReview(); return; }
+  if(btn.dataset.win){ review.setWinner(e.rally, review.winner(e.rally) === btn.dataset.win ? null : btn.dataset.win); saveGame(); renderReview(); return; }
   if(btn.dataset.nav) step(+btn.dataset.nav);
 }
 function setGrade(g){
   const e = reviewing.list[reviewing.i];
-  review.grade(e.id, g); renderReview();
+  review.grade(e.id, g); saveGame(); renderReview();
   if(reviewing.i < reviewing.list.length - 1) setTimeout(() => { if(reviewing) step(1); }, 450);   // on to the next touch
 }
 function step(d){
