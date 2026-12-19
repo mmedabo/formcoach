@@ -11,6 +11,8 @@ import { analyzeVideoFile } from "../coach/analyze.js";
 import { repNumbers } from "../coach/reps.js";
 import { makeCoachVideo, makeReportImage, shareOrSave } from "./share.js";
 import { getDemoProvider, describeFocus, drawPose, FOCUS } from "../coach/demo.js";
+import { saveRecord, records } from "../store.js";
+import { keepAwake } from "../wake.js";
 
 // Which muscles each movement works (presentation only — lives with the output).
 export const MUSCLES = {
@@ -359,6 +361,7 @@ export function renderResults(app, ctx){
       <input type="file" id="fileInput" accept="video/*" hidden />
       <div class="progress-wrap" id="progWrap" style="display:none"><div class="progress-bar" id="progBar"></div></div>
       <p class="coach-note">${canRecord ? "Tip: prop your phone, step back 2–3 m, and keep the lighting even." : "Recording isn't available here — upload a clip from your device."}</p>
+      <div class="past" id="pastReports"></div>
     </div>
 
     <div class="results-output" id="rOutput">
@@ -415,6 +418,25 @@ export function renderResults(app, ctx){
   }
   let facing = "user";   // "user" = front (selfie) camera, "environment" = back camera
 
+  // Past reports: every analysed clip is saved on this device (numbers and fixes, not the video).
+  const escT = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;" }[c]));
+  function renderPast(){
+    const a = records("results").slice(-8).reverse();
+    app.querySelector("#pastReports").innerHTML = a.length ? `<p class="micro">Past reports · saved on this device</p>` + a.map(x =>
+      `<div class="past-row"><b>${x.score == null ? "—" : x.score}</b><span>${escT(x.athlete || "Athlete")} · ${escT(x.exercise)} · ${x.good}/${x.reps} clean<br>
+        <i>${x.date}${x.topFix ? ` · ${escT(x.topFix)}` : ""}</i></span></div>`).join("") : "";
+  }
+  function saveReport(r){
+    if(!r.reps) return;                             // nothing was graded
+    const fix = r.numbers && r.numbers.fix ? r.numbers.fix : r.corrections[0] ? r.corrections[0].msg : r.fixes && r.fixes[0] ? r.fixes[0].msg : null;
+    saveRecord("results", { id:"r" + Date.now(), athlete: nameEl.value.trim() || null, exerciseId: r.exerciseId, exercise: r.label, kind: r.kind,
+      score: r.score, reps: r.reps, good: r.good, match: r.match ? r.match.score : null, topFix: fix, durationSec: r.durationSec,
+      heightCm: heightCm(), speedLoss: r.numbers ? r.numbers.speedLoss : null,
+      jumpCm: r.jumps && r.jumps.length ? Math.max(...r.jumps.map(j => j.heightCm)) : null });
+    renderPast();
+  }
+  renderPast();
+
   function setState(t){ els.state.textContent = t; }
   function clearObjUrl(){ if(objUrl){ URL.revokeObjectURL(objUrl); objUrl = null; } }
 
@@ -428,7 +450,7 @@ export function renderResults(app, ctx){
 
   async function runAnalysis(fileOrBlob){
     if(busy) return;
-    busy = true;
+    busy = true; keepAwake(true);
     els.upload.disabled = els.record.disabled = true;
     els.progWrap.style.display = ""; els.progBar.style.width = "0%";
     setState("Analysing…");
@@ -436,7 +458,7 @@ export function renderResults(app, ctx){
     try{
       const r = await analyzeVideoFile(fileOrBlob, current, p => { els.progBar.style.width = Math.round(p*100) + "%"; }, { heightCm: heightCm() });
       if(r.numbers && r.numbers.avgScore != null) r.score = r.numbers.avgScore;   // workout reps: score from the checks
-      last = r;
+      last = r; saveReport(r);
       if(playerCleanup){ playerCleanup(); playerCleanup = null; }
       clearObjUrl(); objUrl = r.videoUrl;
       // input panel returns to a done state; the clip now lives in the player
@@ -460,7 +482,7 @@ export function renderResults(app, ctx){
       els.out.innerHTML = `<div class="empty-state">${(err && err.message) || "Couldn't analyse that clip."} Try a clearer, full-body clip.</div>`;
       setState("Analysis failed");
     }finally{
-      busy = false;
+      busy = false; keepAwake(false);
       els.upload.disabled = false; els.record.disabled = !canRecord;
       els.progWrap.style.display = "none";
     }
@@ -495,7 +517,7 @@ export function renderResults(app, ctx){
         stopStream(); els.video.srcObject = null; els.video.style.transform = "none"; endRecUi();
         if(blob.size) runAnalysis(blob); else setState("Nothing recorded");
       };
-      recorder.start();
+      recorder.start(); keepAwake(true);
       const start = Date.now();
       els.badge.style.display = ""; els.badgeText.textContent = "Recording 0s";
       els.upload.style.display = "none"; els.record.style.display = "none"; els.facing.style.display = "none"; els.stop.style.display = "";
@@ -527,7 +549,7 @@ export function renderResults(app, ctx){
   // teardown
   return () => {
     try{ if(recorder && recorder.state === "recording") recorder.stop(); }catch(e){}
-    stopStream();
+    stopStream(); keepAwake(false);
     if(recTimer) clearInterval(recTimer);
     if(playerCleanup){ playerCleanup(); playerCleanup = null; }
     clearObjUrl();

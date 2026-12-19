@@ -61,18 +61,21 @@ export function renderTrack(app, { sport }){
 }
 
 function renderSummary(app){
-  const s = read(); const entries = s.entries || []; const coach = s.coachSessions || [];
+  const s = read(); const entries = s.entries || []; const coach = s.coachSessions || []; const reports = s.results || [], games = s.games || [];
   const sessions = entries.filter(e => e.type !== "Rest").length;
   const minutes = entries.reduce((n,e)=> n + Number(e.duration||0), 0);
-  const cards = [["Logged sessions", sessions], ["Training minutes", minutes], ["Coach sessions", coach.length]];
+  const cards = [["Logged sessions", sessions], ["Training minutes", minutes], ["Coach sessions", coach.length], ["Form reports", reports.length], ["Games", games.length]];
   app.querySelector("#summary").innerHTML = cards.map(([k,v]) => `<div class="summary-card"><span class="micro">${k}</span><b>${v}</b></div>`).join("");
 }
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;" }[c]));
 function renderRecent(app){
   const s = read();
   const all = [...(s.entries||[]).map(e=>({d:e.date, t:`${e.type} · ${e.sport}`, m:e.duration})),
-    ...(s.coachSessions||[]).map(c=>({d:c.date, t:`Coach · ${c.exercise}`, m:c.reps+" reps"}))]
-    .sort((a,b)=> (b.d||"").localeCompare(a.d||"")).slice(0,8);
+    ...(s.coachSessions||[]).map(c=>({d:c.date, t:`Coach · ${c.exercise}`, m:c.reps+" reps"})),
+    ...(s.results||[]).map(r=>({d:r.date, t:`Report · ${r.exercise}${r.athlete ? " · " + r.athlete : ""}`, m:`score ${r.score ?? "—"} · ${r.good}/${r.reps} clean`})),
+    ...(s.games||[]).map(g=>({d:g.date, t:`Game · ${g.sport}`, m:`${g.rallies} rallies · ${g.touches} touches${g.graded ? ` · ${g.graded} graded` : ""}`}))]
+    .sort((a,b)=> (b.d||"").localeCompare(a.d||"")).slice(0,12);
   const el = app.querySelector("#recent");
-  el.innerHTML = all.length ? all.map(r => `<div class="d-ex"><span>${r.t}</span><span class="dose">${r.d} · ${r.m||""}</span></div>`).join("")
+  el.innerHTML = all.length ? all.map(r => `<div class="d-ex"><span>${esc(r.t)}</span><span class="dose">${r.d} · ${r.m||""}</span></div>`).join("")
     : `<div class="empty-state">No sessions yet — log one on the left.</div>`;
 }
